@@ -6,6 +6,19 @@ pub struct DocumentOptions {
     pub head_html: str = "",
 }
 
+/// Empty props struct for Inertia pages that need no server-supplied props.
+@derive(Copy, Eq, Show, std.Json)
+pub struct EmptyProps {}
+
+/// Inline `<script>` that applies a saved color-scheme preference before first paint.
+pub fn color_scheme_head_script(
+    storage_key: str = "color-scheme",
+    attr: str = "colorScheme",
+    fallback: str = "system",
+) -> str {
+    "<script>try{document.documentElement.dataset.$attr=localStorage.getItem(\"$storage_key\")??\"$fallback\"}catch{}</script>"
+}
+
 @derive(std.Json)
 priv struct InertiaPage<P> {
     component: str,

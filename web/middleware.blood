@@ -202,3 +202,29 @@ pub fn apply_default_headers(move res: http.Response, headers: [(str, str)]) -> 
     }
     res
 }
+
+/// Applies baseline anti-sniffing and clickjacking headers without overriding headers
+/// already set by a handler (such as a file-specific `Content-Security-Policy`).
+pub fn apply_security_headers(move res: http.Response) -> http.Response {
+    let out = apply_default_headers(move res, [("X-Content-Type-Options", "nosniff")])
+    if out.header("Content-Security-Policy").is_some() { return out }
+    apply_default_headers(move out, [
+        ("X-Frame-Options", "DENY"),
+        ("Content-Security-Policy", "frame-ancestors 'none'"),
+    ])
+}
+
+/// Middleware layer that blocks cross-site mutating browser requests (`check_origin_if_present`)
+/// and applies `apply_security_headers` to every response.
+pub layer Guard: http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let is_reading = req.method() == .Get || req.method() == .Head
+        let res = if !is_reading && check_origin_if_present(req).is_err() {
+            refusal_text(Refusal { kind: .Forbidden, message: "Same-origin request required" })
+        } else {
+            http.App.handle(mut req)
+        }
+        apply_security_headers(move res)
+    }
+}

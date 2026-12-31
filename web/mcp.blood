@@ -1,0 +1,18 @@
+namespace vial.web
+
+/// Extracts the MCP protocol headers from an HTTP request.
+pub fn mcp_headers(req: http.Request) -> vial.mcp.Headers {
+    vial.mcp.Headers {
+        version: req.header(vial.mcp.HEADER_VERSION),
+        method: req.header(vial.mcp.HEADER_METHOD),
+        name: req.header(vial.mcp.HEADER_NAME),
+    }
+}
+
+/// Converts a `vial.mcp.Answer` into an HTTP response (`application/json`, `Cache-Control: no-store`).
+pub fn mcp_response(answer: vial.mcp.Answer) -> http.Response {
+    if answer.body.is_empty() { return http.Response.empty(answer.status) }
+    http.Response.text(answer.status, answer.body.clone())
+        .with_content_type("application/json")
+        .with_header("Cache-Control", "no-store")
+}

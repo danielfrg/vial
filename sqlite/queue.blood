@@ -2,46 +2,154 @@
 /// and without shared memory (unavailable on network filesystems), concurrent connections contend.
 namespace vial.sqlite
 
-/// A statement queued for the database task, along with its one-shot reply sink.
-pub linear struct Statement {
-    priv kind: sql.BatchKind,
-    priv text: str,
-    priv params: Vec<sql.Val>,
-    priv id: u64,
-    priv answer: std.sync.Sink<Result<sql.BatchOut, sql.Error>>,
+/// A single step inside a queued transaction.
+pub linear enum TxStep {
+    Run {
+        kind: sql.BatchKind,
+        text: str,
+        params: Vec<sql.Val>,
+        id: u64,
+        answer: std.sync.Sink<Result<sql.BatchOut, sql.Error>>,
+    },
+    Commit {
+        answer: std.sync.Sink<Result<(), sql.Error>>,
+    },
+    Rollback {
+        answer: std.sync.Sink<Result<(), sql.Error>>,
+    },
 }
 
-/// Queue of SQL statements waiting for the single SQLite connection.
+/// One queued operation for the database task: an auto-commit statement, a script, or a transaction.
+pub linear enum Work {
+    Run {
+        kind: sql.BatchKind,
+        text: str,
+        params: Vec<sql.Val>,
+        id: u64,
+        answer: std.sync.Sink<Result<sql.BatchOut, sql.Error>>,
+    },
+    ExecScript {
+        script: str,
+        answer: std.sync.Sink<Result<(), sql.Error>>,
+    },
+    Begin {
+        mode: sql.TxMode,
+        steps: std.sync.Channel<TxStep>,
+        answer: std.sync.Sink<Result<u64, sql.Error>>,
+    },
+}
+
+priv linear struct ActiveTx {
+    id: u64,
+    sink: std.sync.Sink<TxStep>,
+}
+
+/// Queue of SQL work waiting for the single SQLite connection.
 pub shareable service Database {
-    /// Runs a statement on the connection task and waits for its result.
+    /// Runs an auto-commit statement on the connection task and waits for its result.
     fn run(kind: sql.BatchKind, text: str, params: [sql.Val], id: u64) -> sql.BatchOut fails { sql.Error }
-    /// Returns the next statement to execute, or `.None` once closed.
-    fn next() -> Option<Statement>
+    /// Runs a multi-statement SQL script on the connection task.
+    fn exec_script(script: str) fails { sql.Error }
+    /// Begins a transaction exclusively on the connection task until `commit` or `rollback`.
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error }
+    /// Runs a statement inside an open transaction `tx_id`.
+    fn run_in(tx_id: u64, kind: sql.BatchKind, text: str, params: [sql.Val], id: u64) -> sql.BatchOut fails { sql.Error }
+    /// Commits transaction `tx_id` and releases the connection for other tasks.
+    fn commit(tx_id: u64) fails { sql.Error }
+    /// Rolls back transaction `tx_id` and releases the connection for other tasks.
+    fn rollback(tx_id: u64) fails { sql.Error }
+    /// Returns the next queued item to execute, or `.None` once closed.
+    fn next() -> Option<Work>
     fn close()
 }
 
 pub layer Database.Queue: Database {
-    let waiting: std.sync.Channel<Statement> = std.sync.Channel.new<Statement>(0)
-    defer end(move waiting)
+    let waiting: std.sync.Channel<Work> = std.sync.Channel.new<Work>(0)
+    let active: std.sync.Shared<std.sync.Mutex<Option<ActiveTx>>> = std.sync.Shared.new_mutex<Option<ActiveTx>>(.None)
+    defer end(move waiting, move active)
 
     fn run(kind: sql.BatchKind, text: str, params: [sql.Val], id: u64) -> sql.BatchOut fails { sql.Error } {
         let answers: std.sync.Channel<Result<sql.BatchOut, sql.Error>> = std.sync.Channel.new<Result<sql.BatchOut, sql.Error>>(1)
         defer std.sync.Channel.release(move answers)
-        let statement = Statement { kind, text: text.clone(), params: params.to_vec(), id, answer: answers.sink() }
-        match waiting.send(move statement) {
-            .Ok(_) => {}
-            .Err(unsent) => {
-                match move unsent {
-                    .Full { item } => drop(move item),
-                    .Closed { item } => drop(move item),
-                }
-                fail .Connection
-            }
-        }
+        let work = Work.Run { kind, text: text.clone(), params: params.to_vec(), id, answer: answers.sink() }
+        send_work(waiting, move work)?
         let answer = answers.recv() catch { _ => fail .Connection }
         (move answer)?
     }
-    fn next() -> Option<Statement> { let next: Option<Statement> = try waiting.recv(); move next }
+
+    fn exec_script(script: str) fails { sql.Error } {
+        let answers: std.sync.Channel<Result<(), sql.Error>> = std.sync.Channel.new<Result<(), sql.Error>>(1)
+        defer std.sync.Channel.release(move answers)
+        let work = Work.ExecScript { script: script.clone(), answer: answers.sink() }
+        send_work(waiting, move work)?
+        let answer = answers.recv() catch { _ => fail .Connection }
+        (move answer)?
+    }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        let steps: std.sync.Channel<TxStep> = std.sync.Channel.new<TxStep>(0)
+        let sink = steps.sink()
+        let answers: std.sync.Channel<Result<u64, sql.Error>> = std.sync.Channel.new<Result<u64, sql.Error>>(1)
+        defer std.sync.Channel.release(move answers)
+        let work = Work.Begin { mode, steps: move steps, answer: answers.sink() }
+        if (try send_work(waiting, move work)).is_err() {
+            std.sync.Sink.release(move sink)
+            fail .Connection
+        }
+        let reply = answers.recv() catch { _ => {
+            std.sync.Sink.release(move sink)
+            fail .Connection
+        } }
+        let tx_id = match move reply {
+            .Ok(id) => id,
+            .Err(err) => {
+                std.sync.Sink.release(move sink)
+                fail err
+            }
+        }
+        let replaced = std.sync.Shared.with_mutex(active, { mut slot =>
+            let old = move slot
+            slot = .Some(ActiveTx { id: tx_id, sink: move sink })
+            move old
+        })
+        drop_active(move replaced)
+        tx_id
+    }
+
+    fn run_in(tx_id: u64, kind: sql.BatchKind, text: str, params: [sql.Val], id: u64) -> sql.BatchOut fails { sql.Error } {
+        let sink = share_active_sink(active, tx_id) ?? fail .Usage
+        defer std.sync.Sink.release(move sink)
+        let answers: std.sync.Channel<Result<sql.BatchOut, sql.Error>> = std.sync.Channel.new<Result<sql.BatchOut, sql.Error>>(1)
+        defer std.sync.Channel.release(move answers)
+        let step = TxStep.Run { kind, text: text.clone(), params: params.to_vec(), id, answer: answers.sink() }
+        send_step(sink, move step)?
+        let answer = answers.recv() catch { _ => fail .Connection }
+        (move answer)?
+    }
+
+    fn commit(tx_id: u64) fails { sql.Error } {
+        let sink = take_active_sink(active, tx_id) ?? fail .Usage
+        defer std.sync.Sink.release(move sink)
+        let answers: std.sync.Channel<Result<(), sql.Error>> = std.sync.Channel.new<Result<(), sql.Error>>(1)
+        defer std.sync.Channel.release(move answers)
+        let step = TxStep.Commit { answer: answers.sink() }
+        send_step(sink, move step)?
+        let answer = answers.recv() catch { _ => fail .Connection }
+        (move answer)?
+    }
+
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        let .Some(sink) = take_active_sink(active, tx_id) else { return }
+        defer std.sync.Sink.release(move sink)
+        let answers: std.sync.Channel<Result<(), sql.Error>> = std.sync.Channel.new<Result<(), sql.Error>>(1)
+        defer std.sync.Channel.release(move answers)
+        let step = TxStep.Rollback { answer: answers.sink() }
+        send_step(sink, move step)?
+        let answer = answers.recv() catch { _ => fail .Connection }
+        (move answer)?
+    }
+
+    fn next() -> Option<Work> { let next: Option<Work> = try waiting.recv(); move next }
     fn close() { waiting.close() }
 }
 
@@ -50,34 +158,179 @@ pub fn enable_network_safe_mode() needs { sql.sqlite.Sqlite } fails { sql.Error 
     sql.sqlite.Sqlite.pragma_exec("journal_mode = DELETE")?
 }
 
-/// Executes queued statements on the single `sql.Db` connection until `Database.close()` is called.
+/// Executes queued statements and transactions on the single `sql.Db` connection until `Database.close()` is called.
 pub fn serve() needs { Database, sql.Db } {
-    while Database.next() is .Some(statement) {
-        let Statement { kind, text, params, id, answer } = move statement
-        let _ = answer.send(try sql.Db.run(.Auto, kind, text, params, id))
-        std.sync.Sink.release(move answer)
+    while Database.next() is .Some(work) {
+        match move work {
+            .Run { kind, text, params, id, answer } => {
+                let _ = answer.send(try sql.Db.run(.Auto, kind, text, params, id))
+                std.sync.Sink.release(move answer)
+            }
+            .ExecScript { script, answer } => {
+                let _ = answer.send(try sql.Db.exec_script(script))
+                std.sync.Sink.release(move answer)
+            }
+            .Begin { mode, steps, answer } => {
+                match try sql.Db.begin(mode) {
+                    .Ok(tx_id) => {
+                        let _ = answer.send(.Ok(tx_id))
+                        std.sync.Sink.release(move answer)
+                        serve_tx(tx_id, move steps)
+                    }
+                    .Err(err) => {
+                        let _ = answer.send(.Err(err))
+                        std.sync.Sink.release(move answer)
+                        close_steps(move steps)
+                    }
+                }
+            }
+        }
     }
+}
+
+priv fn serve_tx(tx_id: u64, move steps: std.sync.Channel<TxStep>) needs { sql.Db } {
+    let finished = false
+    while !finished {
+        let next: Option<TxStep> = try steps.recv()
+        let .Some(step) = move next else { break }
+        match move step {
+            .Run { kind, text, params, id, answer } => {
+                let _ = answer.send(try sql.Db.run(.In(tx_id), kind, text, params, id))
+                std.sync.Sink.release(move answer)
+            }
+            .Commit { answer } => {
+                let res = try sql.Db.commit(tx_id)
+                if res.is_err() { sql.Db.rollback(tx_id) ?? () }
+                let _ = answer.send(move res)
+                std.sync.Sink.release(move answer)
+                finished = true
+            }
+            .Rollback { answer } => {
+                let _ = answer.send(try sql.Db.rollback(tx_id))
+                std.sync.Sink.release(move answer)
+                finished = true
+            }
+        }
+    }
+    if !finished {
+        sql.Db.rollback(tx_id) ?? ()
+    }
+    close_steps(move steps)
 }
 
 /// `sql.Db` adapter for worker/background tasks without direct connection ownership.
-/// Statements run individually in `.Auto` mode (no multi-statement transactions).
+/// Supports auto-commit statements, scripts, and queued transactions (`sql.tx_read` / `sql.tx_write`).
 pub layer Shared: sql.Db needs { Database } {
     fn dialect() -> sql.Dialect { .Sqlite }
     fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
-        if tx != .Auto { fail .Usage }
-        Database.run(kind, s, params, stmt_id)?
+        match tx {
+            .Auto => Database.run(kind, s, params, stmt_id)?,
+            .In(tx_id) => Database.run_in(tx_id, kind, s, params, stmt_id)?,
+        }
     }
-    fn exec_script(_s: str) fails { sql.Error } { fail .Usage }
-    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail .Usage }
-    fn commit(_tx_id: u64) fails { sql.Error } { fail .Usage }
-    fn rollback(_tx_id: u64) fails { sql.Error } { fail .Usage }
+    fn exec_script(s: str) fails { sql.Error } { Database.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { Database.begin(mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { Database.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { Database.rollback(tx_id)? }
 }
 
-priv fn drop(move statement: Statement) {
-    let Statement { answer, .. } = move statement
-    std.sync.Sink.release(move answer)
+priv fn send_work(waiting: std.sync.Channel<Work>, move work: Work) fails { sql.Error } {
+    match waiting.send(move work) {
+        .Ok(_) => {}
+        .Err(unsent) => {
+            match move unsent {
+                .Full { item } => drop_work(move item),
+                .Closed { item } => drop_work(move item),
+            }
+            fail .Connection
+        }
+    }
 }
 
-priv fn end(move waiting: std.sync.Channel<Statement>) {
-    std.sync.Channel.close_drain(move waiting) { move statement => drop(move statement) }
+priv fn send_step(sink: std.sync.Sink<TxStep>, move step: TxStep) fails { sql.Error } {
+    match sink.send(move step) {
+        .Ok(_) => {}
+        .Err(unsent) => {
+            match move unsent {
+                .Full { item } => drop_step(move item),
+                .Closed { item } => drop_step(move item),
+            }
+            fail .Connection
+        }
+    }
+}
+
+priv fn share_active_sink(
+    active: std.sync.Shared<std.sync.Mutex<Option<ActiveTx>>>,
+    tx_id: u64,
+) -> Option<std.sync.Sink<TxStep>> {
+    std.sync.Shared.with_mutex(active, { mut slot =>
+        match slot {
+            .Some(tx) if tx.id == tx_id => .Some(std.sync.Sink.share(tx.sink)),
+            _ => .None,
+        }
+    })
+}
+
+priv fn take_active_sink(
+    active: std.sync.Shared<std.sync.Mutex<Option<ActiveTx>>>,
+    tx_id: u64,
+) -> Option<std.sync.Sink<TxStep>> {
+    std.sync.Shared.with_mutex(active, { mut slot =>
+        let matches = match slot {
+            .Some(tx) if tx.id == tx_id => true,
+            _ => false,
+        }
+        if !matches { return .None }
+        let old = move slot
+        slot = .None
+        match move old {
+            .Some(ActiveTx { sink, .. }) => .Some(move sink),
+            .None => .None,
+        }
+    })
+}
+
+priv fn drop_step(move step: TxStep) {
+    match move step {
+        .Run { answer, .. } => std.sync.Sink.release(move answer),
+        .Commit { answer } => std.sync.Sink.release(move answer),
+        .Rollback { answer } => std.sync.Sink.release(move answer),
+    }
+}
+
+priv fn close_steps(move steps: std.sync.Channel<TxStep>) {
+    std.sync.Channel.close_drain(move steps) { move step => drop_step(move step) }
+}
+
+priv fn drop_work(move work: Work) {
+    match move work {
+        .Run { answer, .. } => std.sync.Sink.release(move answer),
+        .ExecScript { answer, .. } => std.sync.Sink.release(move answer),
+        .Begin { steps, answer, .. } => {
+            close_steps(move steps)
+            std.sync.Sink.release(move answer)
+        }
+    }
+}
+
+priv fn drop_active(move slot: Option<ActiveTx>) {
+    match move slot {
+        .Some(ActiveTx { sink, .. }) => std.sync.Sink.release(move sink),
+        .None => {}
+    }
+}
+
+priv fn end(
+    move waiting: std.sync.Channel<Work>,
+    move active: std.sync.Shared<std.sync.Mutex<Option<ActiveTx>>>,
+) {
+    let leftover = std.sync.Shared.with_mutex(active, { mut slot =>
+        let old = move slot
+        slot = .None
+        move old
+    })
+    drop_active(move leftover)
+    std.sync.Shared.release_mutex_with(move active) { move slot => drop_active(move slot) }
+    std.sync.Channel.close_drain(move waiting) { move work => drop_work(move work) }
 }

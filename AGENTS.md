@@ -11,22 +11,23 @@ by following these instructions: https://github.com/anomalyco/blood and read its
 `package.blood` defines the single `vial` library package and pins the Blood toolchain:
 
 - `web/` (`vial.web`):
-  - `assets.blood`: Vite manifest and dev-server tags, `load_frontend`, `shareable service Assets`
-  - `inertia.blood`: Inertia v3 HTML/JSON rendering (`DocumentOptions` with `title` and `head_html`), version `409`, and `inertia_redirect`
+  - `assets.blood`: Vite manifest and dev-server tags, `load_frontend` (with optional `url_prefix`), `shareable service Assets`
+  - `inertia.blood`: Inertia v3 HTML/JSON rendering (`DocumentOptions`, `EmptyProps`, `color_scheme_head_script`), version `409`, and `inertia_redirect`
   - `files.blood`: `shareable service WebFiles`, safe static file serving (`serve_file`, `serve_asset`) with immutable cache on hashed assets, and RFC 5987 `content_disposition`
-  - `logs.blood`: `LogLine`, `shareable service Logs`, bounded in-memory log buffers (`Logs.InMemory`, `Logs.Bounded`) that mirror to stderr
-  - `middleware.blood`: `clean_path_redirect`, `check_origin_if_present`, `check_same_origin`, `check_configured_origin`, `is_json_content_type`, `apply_default_headers`
+  - `logs.blood`: `LogLine` (`seq`, `time`, `level`, `text`), `shareable service Logs` (`add`, `warn`, `error`, `list`, `list_since`, `clear`), bounded in-memory log buffers (`Logs.InMemory`, `Logs.Bounded`) that mirror to stderr
+  - `middleware.blood`: `clean_path_redirect`, `check_origin_if_present`, `check_same_origin`, `check_configured_origin`, `is_json_content_type`, `apply_default_headers`, `apply_security_headers`, `layer Guard`
+  - `mcp.blood`: `mcp_headers`, `mcp_response` HTTP bridge helpers for `vial.mcp`
   - `errors.blood`: `Refusal`/`RefusalKind` (`refusal_json`, `refusal_text`) and `problem_json`
-  - `env.blood`: `InvalidSetting`, `env_host`, `env_port`, `env_bool`, `env_required`
-  - `server.blood`: `ServerOptions`, `server_config`, `worker_config`, `run_server_with_hub`, `run_server`
+  - `env.blood`: `InvalidSetting`, `parse_host`, `parse_port`, `parse_bool`, `env_host`, `env_port`, `env_bool`, `env_optional`, `env_required`
+  - `server.blood`: `ServerOptions`, `server_config`, `worker_config`, `linear struct Bound`, `with_server`, `serve`, `run_server_with_hub`, `run_server`
 - `auth/` (`vial.auth`):
   - `passwords.blood`: Argon2id `hash_password`/`password_matches`, SHA-256 `hash_token`, `random_hex`
   - `attempts.blood`: `shareable service Attempts` and `Attempts.InMemory` brute-force throttle
   - `http.blood`: `bearer_token`, `cookie`, `format_session_cookie`
 - `mcp/` (`vial.mcp`):
-  - `mcp.blood`: stateless MCP JSON-RPC protocol (`2026-07-28` + legacy handshake), header checks, text/image tool content
+  - `mcp.blood`: stateless MCP JSON-RPC protocol (`2026-07-28` + legacy handshake), header constants/checks, `ToolEntry`, `encode_tools`, `EMPTY_SCHEMA`, text/image tool content
 - `sqlite/` (`vial.sqlite`):
-  - `queue.blood`: single-writer `Database.Queue`, `serve()`, `Shared: sql.Db` adapter, and `enable_network_safe_mode()`
+  - `queue.blood`: single-writer `Database.Queue` with queued transactions (`begin`/`commit`/`rollback`), `serve()`, `Shared: sql.Db` adapter, and `enable_network_safe_mode()`
 
 ## Library rules
 

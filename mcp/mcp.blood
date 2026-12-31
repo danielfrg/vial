@@ -5,6 +5,10 @@
 namespace vial.mcp
 
 pub const CURRENT: str = "2026-07-28"
+pub const HEADER_VERSION: str = "MCP-Protocol-Version"
+pub const HEADER_METHOD: str = "Mcp-Method"
+pub const HEADER_NAME: str = "Mcp-Name"
+pub const EMPTY_SCHEMA: str = r#"{"type":"object","properties":{},"additionalProperties":false}"#
 const OLDER: [str; 2] = ["2025-11-25", "2025-06-18"]
 const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
 
@@ -114,6 +118,24 @@ fn complete(asked: Asked, result: str) -> str {
     if !asked.is_current { return result.clone() }
     let rest = result[1..result.len()].clone()
     if rest == "}" { r#"{"resultType":"complete"}"# } else { "{\"resultType\":\"complete\",$rest" }
+}
+
+/// One tool description returned by `tools/list`.
+@derive(std.Json, Eq, Show)
+pub struct ToolEntry {
+    pub name: str,
+    pub description: str,
+    @std.Json(rename: "inputSchema", raw) pub input_schema: str,
+}
+
+/// Encodes a slice of `ToolEntry` values as the JSON array expected by `listed`.
+pub fn encode_tools(entries: [ToolEntry]) -> str {
+    std.json.encode(entries.to_vec())
+}
+
+/// Encodes a plain-text tool result item.
+pub fn text_content(text: str) -> str {
+    content(.Text { text: text.clone() })
 }
 
 /// `tools` is a list as JSON. It depends on the token, so nobody else may keep it.

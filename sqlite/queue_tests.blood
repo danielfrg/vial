@@ -26,6 +26,61 @@ test "after closing nothing waits" {
     }
 }
 
+@derive(Copy, Eq, Show)
+priv struct AbortTx {}
+
+test "queued transactions commit atomically, roll back on failure, and serialize across tasks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, Database.Queue } {
+        let (final_count, rolled_back_count) = scope {
+            let serving = fork { serve() }
+            defer std.tasks.Task.join_ok<()>(move serving)
+            defer Database.close()
+            provide { Shared } {
+                sql.Db.exec_script("CREATE TABLE items (name TEXT NOT NULL UNIQUE);")?
+
+                // Concurrent write transactions serialize cleanly without Busy errors.
+                let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+                for i in 0u64..6 {
+                    workers.push_linear(fork {
+                        let _ = try add_pair_tx("batch-$i")
+                    })
+                }
+                for t in move workers { std.tasks.Task.join_ok<()>(move t) }
+                let count = sql"SELECT count(*) FROM items".scalar<i64>() ?? 0
+
+                // A failing transaction rolls back its earlier writes.
+                let aborted = try {
+                    sql.tx_write({ mut tx =>
+                        let _ = tx.exec(sql"INSERT INTO items (name) VALUES ('should-rollback')")?
+                        fail AbortTx {}
+                    })?
+                    false
+                } catch {
+                    AbortTx {} => true,
+                    _ => ?,
+                }
+                assert aborted
+                let after = sql"SELECT count(*) FROM items".scalar<i64>() ?? 0
+                (count, after)
+            }
+        }
+        assert final_count == 12
+        assert rolled_back_count == 12
+    }
+}
+
+fn add_pair_tx(prefix: str) needs { Database } fails { sql.Error } {
+    provide { Shared } {
+        sql.tx_write({ mut tx =>
+            let a = "$prefix-a"
+            let b = "$prefix-b"
+            let _ = tx.exec(sql"INSERT INTO items (name) VALUES ($a)")?
+            let _ = tx.exec(sql"INSERT INTO items (name) VALUES ($b)")?
+            ()
+        })?
+    }
+}
+
 fn add(name: str) -> bool needs { Database } {
     provide { Shared } {
         let done: Option<u64> = try { let _ = sql"INSERT INTO names (name) VALUES ($name)".exec()?; 1u64 }

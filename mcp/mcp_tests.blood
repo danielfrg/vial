@@ -83,6 +83,12 @@ test "answers have what each version wants" {
     assert called(now, [content(.Text { text: "a\"b" })], true).body == r#"{"jsonrpc":"2.0","id":7,"result":{"resultType":"complete","content":[{"type":"text","text":"a\"b"}],"isError":true}}"#
     let picture = content(.Image { data: "aGk=", mime: "image/png" })
     assert called(before, [picture], false).body == r#"{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"image","data":"aGk=","mimeType":"image/png"}],"isError":false}}"#
+
+    let encoded = encode_tools([
+        ToolEntry { name: "ping", description: "Ping server", input_schema: EMPTY_SCHEMA },
+    ])
+    assert encoded == r#"[{"name":"ping","description":"Ping server","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}]"#
+    assert text_content("hi") == r#"{"type":"text","text":"hi"}"#
 }
 
 fn header(text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text.clone()) } }

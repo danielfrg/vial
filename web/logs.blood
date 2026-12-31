@@ -4,58 +4,115 @@ namespace vial.web
 pub const DEFAULT_MAX_LOG_LINES: u64 = 500
 pub const DEFAULT_MAX_LOG_BYTES: u64 = 500
 
-/// One recorded log line. `time` is milliseconds since 1970 (UTC).
+/// One recorded log line. `seq` is monotonically increasing (starting at 1),
+/// `time` is milliseconds since 1970 (UTC), and `level` is `"info"`, `"warn"`, or `"error"`.
 @derive(std.Json, Eq, Show)
 pub struct LogLine {
+    pub seq: u64,
     pub time: i64,
+    pub level: str,
     pub text: str,
 }
 
 /// Bounded in-memory log buffer that also writes each line to stderr.
 pub shareable service Logs {
-    /// Prints `text` to stderr and appends it to the buffer (truncated if over the byte limit).
+    /// Prints `text` to stderr and appends it at level `"info"` (truncated if over the byte limit).
     fn add(text: str)
+    /// Prints `text` to stderr and appends it at level `"warn"`.
+    fn warn(text: str)
+    /// Prints `text` to stderr and appends it at level `"error"`.
+    fn error(text: str)
     /// The kept lines, oldest first.
     fn list() -> Vec<LogLine>
+    /// Kept lines with `seq > after_seq`, oldest first.
+    fn list_since(after_seq: u64) -> Vec<LogLine>
+    /// Empties the buffer without resetting sequence numbers.
+    fn clear()
+}
+
+priv struct LogBuffer {
+    next_seq: u64,
+    lines: Vec<LogLine>,
 }
 
 /// Bounded in-memory log buffer with default limits (`500` lines, `500` bytes per line).
 pub layer Logs.InMemory: Logs needs { std.sys.Stdio, std.sys.Clock } {
-    let lines: std.sync.Shared<std.sync.Mutex<Vec<LogLine>>> = std.sync.Shared.new_mutex<Vec<LogLine>>([])
+    let buf: std.sync.Shared<std.sync.Mutex<LogBuffer>> = std.sync.Shared.new_mutex<LogBuffer>(LogBuffer { next_seq: 1, lines: [] })
 
     fn add(text: str) {
-        record_line(lines, text, DEFAULT_MAX_LOG_LINES, DEFAULT_MAX_LOG_BYTES)
+        record_line(buf, "info", text, DEFAULT_MAX_LOG_LINES, DEFAULT_MAX_LOG_BYTES)
+    }
+    fn warn(text: str) {
+        record_line(buf, "warn", text, DEFAULT_MAX_LOG_LINES, DEFAULT_MAX_LOG_BYTES)
+    }
+    fn error(text: str) {
+        record_line(buf, "error", text, DEFAULT_MAX_LOG_LINES, DEFAULT_MAX_LOG_BYTES)
     }
     fn list() -> Vec<LogLine> {
-        std.sync.Shared.with_mutex(lines, { mut l => l.clone() })
+        std.sync.Shared.with_mutex(buf, { mut b => b.lines.clone() })
+    }
+    fn list_since(after_seq: u64) -> Vec<LogLine> {
+        std.sync.Shared.with_mutex(buf, { mut b => copy_since(b.lines, after_seq) })
+    }
+    fn clear() {
+        std.sync.Shared.with_mutex(buf, { mut b => { b.lines = [] } })
     }
 }
 
 /// Bounded in-memory log buffer with custom limits (each clamped to at least 1).
 pub layer Logs.Bounded(max_lines: u64, max_bytes: u64): Logs needs { std.sys.Stdio, std.sys.Clock } {
-    let lines: std.sync.Shared<std.sync.Mutex<Vec<LogLine>>> = std.sync.Shared.new_mutex<Vec<LogLine>>([])
+    let buf: std.sync.Shared<std.sync.Mutex<LogBuffer>> = std.sync.Shared.new_mutex<LogBuffer>(LogBuffer { next_seq: 1, lines: [] })
 
     fn add(text: str) {
-        record_line(lines, text, max_lines, max_bytes)
+        record_line(buf, "info", text, max_lines, max_bytes)
+    }
+    fn warn(text: str) {
+        record_line(buf, "warn", text, max_lines, max_bytes)
+    }
+    fn error(text: str) {
+        record_line(buf, "error", text, max_lines, max_bytes)
     }
     fn list() -> Vec<LogLine> {
-        std.sync.Shared.with_mutex(lines, { mut l => l.clone() })
+        std.sync.Shared.with_mutex(buf, { mut b => b.lines.clone() })
+    }
+    fn list_since(after_seq: u64) -> Vec<LogLine> {
+        std.sync.Shared.with_mutex(buf, { mut b => copy_since(b.lines, after_seq) })
+    }
+    fn clear() {
+        std.sync.Shared.with_mutex(buf, { mut b => { b.lines = [] } })
     }
 }
 
+priv fn copy_since(lines: Vec<LogLine>, after_seq: u64) -> Vec<LogLine> {
+    let out: Vec<LogLine> = []
+    for line in lines {
+        if line.seq > after_seq { out.push(line.clone()) }
+    }
+    out
+}
+
 priv fn record_line(
-    lines: std.sync.Shared<std.sync.Mutex<Vec<LogLine>>>,
+    buf: std.sync.Shared<std.sync.Mutex<LogBuffer>>,
+    level: str,
     text: str,
     max_lines: u64,
     max_bytes: u64,
 ) needs { std.sys.Stdio, std.sys.Clock } {
     let cap_lines = if max_lines == 0 { 1 } else { max_lines }
     let cap_bytes = if max_bytes == 0 { 1 } else { max_bytes }
-    std.sys.Stdio.eprintln(text)
-    let line = LogLine { time: std.sys.Clock.wall().ns / 1_000_000, text: truncate_line(text, cap_bytes) }
-    std.sync.Shared.with_mutex(lines, { mut l =>
-        if l.len() >= cap_lines { l.drop_front(l.len() + 1 - cap_lines) }
-        l.push(line)
+    if level == "info" {
+        std.sys.Stdio.eprintln(text)
+    } else {
+        std.sys.Stdio.eprintln("[$level] $text")
+    }
+    let time = std.sys.Clock.wall().ns / 1_000_000
+    let short = truncate_line(text, cap_bytes)
+    std.sync.Shared.with_mutex(buf, { mut b =>
+        let seq = b.next_seq
+        b.next_seq += 1
+        let line = LogLine { seq, time, level: level.clone(), text: short.clone() }
+        if b.lines.len() >= cap_lines { b.lines.drop_front(b.lines.len() + 1 - cap_lines) }
+        b.lines.push(line)
     })
 }
 
