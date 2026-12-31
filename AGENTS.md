@@ -1,7 +1,7 @@
 # Agent instructions
 
-Vial is a lightweight web framework for Blood applications, shipped as a single Blood package (`vial`)
-organized into focused module folders (`web/`, `auth/`, `mcp/`, `sqlite/`).
+Vial is a simpe web framework for Blood applications, shipped as a single Blood package (`vial`)
+organized into focused module folders such as: `web/`, `auth/`, `mcp/`, `sqlite/`.
 
 It uses the Blood programming language. If you don't have it, you can set it up
 by following these instructions: https://github.com/anomalyco/blood and read its skill.
@@ -31,7 +31,6 @@ by following these instructions: https://github.com/anomalyco/blood and read its
 
 - Keep every module completely domain-free: no app-specific types, schemas, or business logic.
 - Keep module folders cleanly separated: `mcp/` uses only `std`, `web/` and `auth/` don't touch `sql`, and `sqlite/` doesn't touch `http`.
-- Never put a `fn main()` inside the library package: fetched packages with a `main` force capability grants on consumers (and host layers like `PoolTasks` are refused when fetched).
 - Services used from worker-pool routes (`Assets`, `WebFiles`, `Attempts`, `Database`) must be `pub shareable service`.
 - Run `blood pkg lock` whenever dependencies or the `toolchain` version in `package.blood` change.
 
