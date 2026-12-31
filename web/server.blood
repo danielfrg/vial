@@ -103,7 +103,8 @@ pub fn Bound.run_pooled(move b: Bound)
 }
 
 /// Opens `SIGINT`/`SIGTERM`, binds the TCP listener, and passes the `http.ServerHandle` and linear
-/// `Bound` server to `body`. Use this when background tasks need custom startup or shutdown order.
+/// `Bound` server to `body`. Inside `body`, open a `scope { ... }` to fork background workers with
+/// `handle` and consume `bound` via `bound.run()?`, `bound.run_pooled()?`, or `bound.run_pooled_with_hub()?`.
 pub fn with_server(
     opts: ServerOptions,
     body: (http.ServerHandle, move Bound) -> () from { body } fails E,
@@ -117,33 +118,6 @@ pub fn with_server(
     } }
     defer handle.release()
     body(handle, move Bound { server, signals, opts })?
-}
-
-/// Binds the server, runs `spawn(handle, mut workers)` inside a structured `scope` to launch
-/// background tasks, serves until `SIGINT`/`SIGTERM`, and cancels all spawned workers on exit.
-pub fn serve(
-    opts: ServerOptions,
-    spawn: (http.ServerHandle, mut Vec<std.tasks.Task<(), std.tasks.NoError>>) -> () from { spawn },
-)
-    needs {
-        http.Exchange, std.tasks.Tasks,
-        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
-    }
-    fails { std.sys.IoError, http.RouteConflict } {
-    let signals = std.sys.Signals.open([.Int, .Term])?
-    let (server, handle) = http.BoundServer.bind(server_config(opts)) catch { e => {
-        signals.close() ?? ()
-        fail e
-    } }
-    defer handle.release()
-    let bound = Bound { server, signals, opts }
-    scope {
-        defer std.tasks.scope_token().cancel()
-        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        spawn(handle, mut workers)
-        defer workers.drain_with({ move w => std.tasks.Task.cancel(move w) })
-        bound.run()?
-    }
 }
 
 /// Runs the HTTP server using an already-provided `http.SseHub` with a `WorkerPool`.

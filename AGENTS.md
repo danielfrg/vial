@@ -19,7 +19,7 @@ by following these instructions: https://github.com/anomalyco/blood and read its
   - `mcp.blood`: `mcp_headers`, `mcp_response` HTTP bridge helpers for `vial.mcp`
   - `errors.blood`: `Refusal`/`RefusalKind` (`refusal_json`, `refusal_text`) and `problem_json`
   - `env.blood`: `InvalidSetting`, `parse_host`, `parse_port`, `parse_bool`, `env_host`, `env_port`, `env_bool`, `env_optional`, `env_required`
-  - `server.blood`: `ServerOptions`, `server_config`, `worker_config`, `linear struct Bound`, `with_server`, `serve`, `run_server_with_hub`, `run_server`
+  - `server.blood`: `ServerOptions`, `server_config`, `worker_config`, `linear struct Bound`, `with_server`, `run_server_with_hub`, `run_server`
 - `auth/` (`vial.auth`):
   - `passwords.blood`: Argon2id `hash_password`/`password_matches`, SHA-256 `hash_token`, `random_hex`
   - `attempts.blood`: `shareable service Attempts` and `Attempts.InMemory` brute-force throttle
