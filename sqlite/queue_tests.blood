@@ -1,0 +1,34 @@
+namespace vial.sqlite
+
+test "tasks share one connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory, Database.Queue } {
+        sql"CREATE TABLE names (name TEXT NOT NULL UNIQUE)".exec()?
+        let (count, again) = scope {
+            let serving = fork { serve() }
+            let adding: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
+            for i in 0u64..8 { adding.push_linear(fork { add("name $i") }) }
+            for t in move adding { assert std.tasks.Task.join_ok<bool>(move t) }
+            let count = provide { Shared } { sql"SELECT count(*) FROM names".scalar<i64>() ?? 0 }
+            let again = add("name 1")
+            Database.close()
+            std.tasks.Task.join_ok<()>(move serving)
+            (count, again)
+        }
+        assert count == 8
+        assert !again
+    }
+}
+
+test "after closing nothing waits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Database.Queue } {
+        Database.close()
+        assert !add("late")
+    }
+}
+
+fn add(name: str) -> bool needs { Database } {
+    provide { Shared } {
+        let done: Option<u64> = try { let _ = sql"INSERT INTO names (name) VALUES ($name)".exec()?; 1u64 }
+        done.is_some()
+    }
+}

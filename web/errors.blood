@@ -1,0 +1,67 @@
+namespace vial.web
+
+@derive(Eq, Show, Copy)
+pub enum RefusalKind {
+    Invalid,
+    Forbidden,
+    NotFound,
+    MethodNotAllowed,
+    Conflict,
+    UnsupportedMediaType,
+    Unprocessable,
+    TooManyRequests,
+    BadGateway,
+    Unavailable,
+}
+
+@derive(Eq, Show)
+pub struct Refusal {
+    pub kind: RefusalKind,
+    pub message: str,
+}
+
+@derive(std.Json)
+priv struct ErrorBody {
+    error: str,
+}
+
+@derive(std.Json)
+priv struct ProblemBody {
+    code: str,
+    status: u16,
+    detail: str,
+}
+
+pub fn RefusalKind.status(kind: RefusalKind) -> u16 {
+    match kind {
+        .Invalid => 400,
+        .Forbidden => 403,
+        .NotFound => 404,
+        .MethodNotAllowed => 405,
+        .Conflict => 409,
+        .UnsupportedMediaType => 415,
+        .Unprocessable => 422,
+        .TooManyRequests => 429,
+        .BadGateway => 502,
+        .Unavailable => 503,
+    }
+}
+
+pub fn refusal_json(r: Refusal) -> http.Response {
+    let status = RefusalKind.status(r.kind)
+    http.Response.json(status, ErrorBody { error: r.message.clone() })
+        .with_header("Cache-Control", "no-store")
+}
+
+pub fn refusal_text(r: Refusal) -> http.Response {
+    let status = RefusalKind.status(r.kind)
+    let body = "${r.message}\n"
+    http.Response.text(status, move body)
+        .with_content_type("text/plain; charset=utf-8")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cache-Control", "no-store")
+}
+
+pub fn problem_json(status: u16, code: str, detail: str) -> http.Response {
+    http.Response.problem_json(status, ProblemBody { code: code.clone(), status, detail: detail.clone() })
+}

@@ -1,0 +1,204 @@
+namespace vial.web
+
+priv fn clean_url_path(p: str) -> str {
+    if p.is_empty() { return "/" }
+    let trailing_slash = p.ends_with("/")
+    let parts = p.split("/")
+    let stack: Vec<str> = []
+    for part in parts {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            if !stack.is_empty() {
+                let _ = stack.pop() ?? ""
+            }
+        } else {
+            stack.push(part.clone())
+        }
+    }
+    if stack.is_empty() { return "/" }
+    let joined = std.text.join(stack, "/")
+    if trailing_slash { "/$joined/" } else { "/$joined" }
+}
+
+pub fn clean_path_redirect(raw_path: str) -> Option<http.Response> {
+    let cleaned = clean_url_path(raw_path)
+    if cleaned == raw_path { return .None }
+    .Some(http.Response.empty(301).with_header("Location", cleaned))
+}
+
+priv fn effective_scheme(req: http.Request) -> Result<str, Refusal> {
+    match req.header("X-Forwarded-Proto") {
+        .Some(proto) => {
+            if proto.is_empty() { return .Ok("http") }
+            if proto == "http" || proto == "https" {
+                .Ok(proto)
+            } else {
+                .Err(Refusal { kind: .Forbidden, message: "Invalid forwarded scheme" })
+            }
+        },
+        .None => .Ok("http"),
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            buf.push_byte(b + 32)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() ?? s.clone()
+}
+
+priv fn valid_host_port(authority: str) -> bool {
+    let n = authority.len()
+    if n == 0 { return false }
+    for i in 0..n {
+        let b = authority.byte(i)
+        if b <= 32 || b >= 127 || b == '/' || b == '?' || b == '#' || b == '@' || b == '\\' {
+            return false
+        }
+    }
+
+    if authority.byte(0) == '[' {
+        let close = authority.find("]") ?? return false
+        if close <= 1 { return false }
+        if close + 1 == n { return true }
+        if authority.byte(close + 1) != ':' { return false }
+        let port_str = authority[(close + 2)..n]
+        if port_str.is_empty() { return false }
+        let port = std.num.parse_u64(port_str) ?? return false
+        return port >= 1 && port <= 65535
+    }
+
+    let colon: u64 = 0
+    let has_colon = false
+    for i in 0..n {
+        if authority.byte(i) == ':' {
+            if has_colon { return false }
+            colon = i
+            has_colon = true
+        }
+    }
+    if has_colon {
+        if colon == 0 || colon + 1 >= n { return false }
+        let port_str = authority[(colon + 1)..n]
+        let port = std.num.parse_u64(port_str) ?? return false
+        return port >= 1 && port <= 65535
+    }
+    true
+}
+
+/// Strictly parses `scheme://host[:port]` with no userinfo, path, query, or fragment.
+priv fn parse_origin(raw: str) -> Option<(str, str)> {
+    let sep = raw.find("://") ?? return .None
+    if sep == 0 { return .None }
+    let scheme = ascii_lower(raw[0..sep].clone())
+    if scheme != "http" && scheme != "https" { return .None }
+    let authority = raw[(sep + 3)..raw.len()].clone()
+    if !valid_host_port(authority) { return .None }
+    .Some((scheme, authority))
+}
+
+/// Allows requests with no `Origin` header (non-browser clients); when `Origin` is present,
+/// requires its host to match `Host` over `http` or `https`.
+pub fn check_origin_if_present(req: http.Request) -> Result<(), Refusal> {
+    let .Some(origin_raw) = req.header("Origin") else {
+        return .Ok(())
+    }
+    let .Some(req_host) = req.header("Host") else {
+        return .Err(Refusal { kind: .Forbidden, message: "Same-origin request required" })
+    }
+    if req_host.is_empty() {
+        return .Err(Refusal { kind: .Forbidden, message: "Same-origin request required" })
+    }
+    let .Some((_, origin_host)) = parse_origin(origin_raw) else {
+        return .Err(Refusal { kind: .Forbidden, message: "Same-origin request required" })
+    }
+    if !origin_host.eq_ignore_ascii_case(req_host) {
+        return .Err(Refusal { kind: .Forbidden, message: "Same-origin request required" })
+    }
+    .Ok(())
+}
+
+pub fn check_same_origin(req: http.Request) -> Result<(), Refusal> {
+    let req_scheme = effective_scheme(req)?
+    let .Some(req_host) = req.header("Host") else {
+        return .Err(Refusal { kind: .Forbidden, message: "Same-origin request required" })
+    }
+    if req_host.is_empty() {
+        return .Err(Refusal { kind: .Forbidden, message: "Same-origin request required" })
+    }
+    let .Some(origin_raw) = req.header("Origin") else {
+        return .Err(Refusal { kind: .Forbidden, message: "Same-origin request required" })
+    }
+    let .Some((origin_scheme, origin_host)) = parse_origin(origin_raw) else {
+        return .Err(Refusal { kind: .Forbidden, message: "Same-origin request required" })
+    }
+    if origin_scheme != req_scheme || !origin_host.eq_ignore_ascii_case(req_host) {
+        return .Err(Refusal { kind: .Forbidden, message: "Same-origin request required" })
+    }
+    .Ok(())
+}
+
+pub fn check_configured_origin(
+    req: http.Request,
+    expected: str,
+    require_origin_header: bool,
+) -> Result<(), Refusal> {
+    let req_scheme = effective_scheme(req)?
+    let .Some((exp_scheme, exp_host)) = parse_origin(expected) else {
+        return .Err(Refusal { kind: .Forbidden, message: "Origin not allowed" })
+    }
+    let .Some(req_host) = req.header("Host") else {
+        return .Err(Refusal { kind: .Forbidden, message: "Origin not allowed" })
+    }
+    if req_scheme != exp_scheme || !req_host.eq_ignore_ascii_case(exp_host) {
+        return .Err(Refusal { kind: .Forbidden, message: "Origin not allowed" })
+    }
+    match req.header("Origin") {
+        .None => {
+            if require_origin_header {
+                return .Err(Refusal { kind: .Forbidden, message: "Origin not allowed" })
+            }
+        },
+        .Some(origin_raw) => {
+            let .Some((origin_scheme, origin_host)) = parse_origin(origin_raw) else {
+                return .Err(Refusal { kind: .Forbidden, message: "Origin not allowed" })
+            }
+            if origin_scheme != exp_scheme || !origin_host.eq_ignore_ascii_case(exp_host) {
+                return .Err(Refusal { kind: .Forbidden, message: "Origin not allowed" })
+            }
+        },
+    }
+    .Ok(())
+}
+
+pub fn is_json_content_type(req: http.Request) -> bool {
+    let .Some(raw) = req.header("Content-Type") else { return false }
+    let parts = raw.split(";")
+    if parts.is_empty() { return false }
+    let media = parts[0].trim()
+    if !media.eq_ignore_ascii_case("application/json") { return false }
+    for i in 1..parts.len() {
+        let param = parts[i].trim()
+        if param.is_empty() { continue }
+        let eq = param.find("=") ?? return false
+        if eq == 0 || eq + 1 >= param.len() { return false }
+    }
+    true
+}
+
+pub fn apply_default_headers(move res: http.Response, headers: [(str, str)]) -> http.Response {
+    for (name, value) in headers {
+        if res.header(name) is .None {
+            res = res.with_header(name, value)
+        }
+    }
+    res
+}

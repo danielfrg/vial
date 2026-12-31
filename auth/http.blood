@@ -1,0 +1,21 @@
+namespace vial.auth
+
+/// Extracts the token from `Authorization: Bearer <token>` (case-insensitive scheme).
+/// Returns `.Some("")` if `Bearer` is sent with no token, distinguishing an empty bearer from no bearer.
+pub fn bearer_token(req: http.Request) -> Option<str> {
+    let header = req.header("Authorization") ?? return .None
+    let space = header.find(" ") ?? header.len()
+    if std.text.lower(header[0..space]) != "bearer" { return .None }
+    .Some(header[space..header.len()].trim().clone())
+}
+
+/// Reads the named cookie from `req`.
+pub fn cookie(req: http.Request, name: str) -> Option<str> {
+    http.Cookie.get(req.header("Cookie") ?? "", name)
+}
+
+/// Formats a `Set-Cookie` header value for a session cookie (`Path=/`, `SameSite=Lax`, `HttpOnly`).
+pub fn format_session_cookie(name: str, value: str, max_age_seconds: u64, secure: bool) -> Option<str> {
+    let options = http.CookieOptions { secure, max_age: .Some(max_age_seconds) }
+    http.Cookie.format(name, value, options)
+}

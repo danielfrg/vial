@@ -1,0 +1,224 @@
+/// The messages of the Model Context Protocol, with which agents use tools. Each request stands on its own: there are no
+/// sessions, and all answers come at once.
+///
+/// Since 2026-07-28 every request says its version, also in the headers. Older clients begin with `initialize`.
+namespace vial.mcp
+
+pub const CURRENT: str = "2026-07-28"
+const OLDER: [str; 2] = ["2025-11-25", "2025-06-18"]
+const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
+
+const PARSE_ERROR: i64 = -32700
+const INVALID_REQUEST: i64 = -32600
+const NO_METHOD: i64 = -32601
+const INVALID_PARAMS: i64 = -32602
+const HEADER_MISMATCH: i64 = -32020
+const UNSUPPORTED_VERSION: i64 = -32022
+
+/// What the client said in the headers.
+pub struct Headers { version: Option<str>, method: Option<str>, name: Option<str> }
+
+/// What goes back. Without a body when nobody waits for an answer.
+@derive(Eq, Show)
+pub struct Answer { status: u16, body: str }
+
+/// Which request it answers, and how.
+@derive(Eq, Show)
+pub struct Asked {
+    /// As JSON.
+    id: str,
+    /// Whether the client speaks the current version.
+    is_current: bool,
+}
+
+pub enum Message {
+    /// There is an answer already.
+    Known { answer: Answer },
+    ListTools { asked: Asked },
+    CallTool { asked: Asked, name: str, arguments: std.json.Value },
+}
+
+/// What the server says of itself.
+pub struct About { name: str, version: str, instructions: str }
+
+pub fn read(bytes: [u8], headers: Headers, about: About) -> Message {
+    let message = std.json.Value.parse_bytes(bytes) catch { std.json.Bad { .. } => return failed(400, "null", PARSE_ERROR, "This isn't JSON") }
+    if !message.is_object() { return failed(400, "null", INVALID_REQUEST, "One message at a time") }
+    let named = text_at(message, "method")
+    let id = match message.get_view("id") {
+        .Some(id) => if id.is_str() || id.is_number() { std.json.encode(id) } else { return failed(400, "null", INVALID_REQUEST, "The id is a text or a number") },
+        // Nobody waits for an answer. Nothing that clients tell changes anything here.
+        .None => return if named is .Some(_) { .Known { answer: Answer { status: 202, body: "" } } } else { failed(400, "null", INVALID_REQUEST, "The method is missing") },
+    }
+    let .Some(method) = named else { return failed(400, id, INVALID_REQUEST, "The method is missing") }
+    let params = message.get_view("params")
+    let version = said_version(params)
+    if version is .Some(said) {
+        if headers.version != .Some(said.clone()) { return failed(400, id, HEADER_MISMATCH, "Header mismatch: MCP-Protocol-Version isn't the version in the body") }
+        if said != CURRENT { return unsupported(id, said) }
+        if headers.method != .Some(method.clone()) { return failed(400, id, HEADER_MISMATCH, "Header mismatch: Mcp-Method isn't the method in the body") }
+        let meta: Option<view std.json.Value> = if params is .Some(p) { p.get_view("_meta") } else { .None }
+        let can: Option<view std.json.Value> = if meta is .Some(m) { m.get_view("io.modelcontextprotocol/clientCapabilities") } else { .None }
+        if !(can is .Some(all) && all.is_object()) { return failed(400, id, INVALID_PARAMS, "clientCapabilities is missing in _meta") }
+        if method == "tools/call" {
+            let name = params_text(params, "name")
+            if name.is_none() || decoded(headers.name) != name { return failed(400, id, HEADER_MISMATCH, "Header mismatch: Mcp-Name isn't the name in the body") }
+        }
+    } else if headers.version is .Some(said) {
+        if said == CURRENT { return failed(400, id, HEADER_MISMATCH, "Header mismatch: the body doesn't say its version") }
+        if method != "initialize" && !is_older(said) { return unsupported(id, said) }
+    }
+    let asked = Asked { id, is_current: version.is_some() }
+    match method {
+        "tools/list" => .ListTools { asked },
+        "tools/call" => {
+            let .Some(name) = params_text(params, "name") else { return wrong(asked, "The name of the tool is missing") }
+            let given: Option<view std.json.Value> = if params is .Some(p) { p.get_view("arguments") } else { .None }
+            let text = if given is .Some(value) { std.json.encode(value) } else { "{}" }
+            let arguments = std.json.Value.parse(text) ?? .Null
+            .CallTool { asked, name, arguments }
+        }
+        "server/discover" if asked.is_current => discovered(asked, about),
+        "initialize" if !asked.is_current => initialized(asked, params_text(params, "protocolVersion") ?? "", about),
+        "ping" if !asked.is_current => .Known { answer: done(asked, "{}") },
+        _ => failed(if asked.is_current { 404 } else { 200 }, asked.id, NO_METHOD, "Method not found"),
+    }
+}
+
+@derive(std.Json)
+struct Reply { jsonrpc: str, @std.Json(raw) id: str, @std.Json(raw) result: str }
+
+@derive(std.Json)
+struct ToolDone { @std.Json(raw) content: str, isError: bool }
+
+/// Something that a tool shows.
+pub enum Content {
+    Text { text: str },
+    /// `data` is in base64, and `mime` like `image/png`.
+    Image { data: str, mime: str },
+}
+
+@derive(std.Json)
+struct TextContent { r#type: str, text: str }
+
+@derive(std.Json)
+struct ImageContent { r#type: str, data: str, mimeType: str }
+
+/// The answer with `result`, an object as JSON.
+fn done(asked: Asked, result: str) -> Answer {
+    Answer { status: 200, body: std.json.encode(Reply { jsonrpc: "2.0", id: asked.id.clone(), result: complete(asked, result) }) }
+}
+
+/// The current version wants to know that nothing more comes.
+fn complete(asked: Asked, result: str) -> str {
+    if !asked.is_current { return result.clone() }
+    let rest = result[1..result.len()].clone()
+    if rest == "}" { r#"{"resultType":"complete"}"# } else { "{\"resultType\":\"complete\",$rest" }
+}
+
+/// `tools` is a list as JSON. It depends on the token, so nobody else may keep it.
+pub fn listed(asked: Asked, tools: str) -> Answer {
+    done(asked, if asked.is_current { "{\"tools\":$tools,\"ttlMs\":300000,\"cacheScope\":\"private\"}" } else { "{\"tools\":$tools}" })
+}
+
+/// What a tool says, each as JSON from `content`. When `is_error`, the agent can try something else.
+pub fn called(asked: Asked, contents: Vec<str>, is_error: bool) -> Answer {
+    done(asked, std.json.encode(ToolDone { content: "[${std.text.join(contents, ",")}]", isError: is_error }))
+}
+
+pub fn content(shown: Content) -> str {
+    match shown {
+        .Text { text } => std.json.encode(TextContent { r#type: "text", text: text.clone() }),
+        .Image { data, mime } => std.json.encode(ImageContent { r#type: "image", data: data.clone(), mimeType: mime.clone() }),
+    }
+}
+
+pub fn no_tool(asked: Asked, name: str) -> Answer { error(200, asked.id, INVALID_PARAMS, "Unknown tool: $name", "") }
+
+@derive(std.Json)
+struct Server { name: str, version: str }
+
+@derive(std.Json)
+struct Discovered { supportedVersions: Vec<str>, @std.Json(raw) capabilities: str, @std.Json(raw) _meta: str, instructions: str, ttlMs: u64, cacheScope: str }
+
+@derive(std.Json)
+struct Initialized { protocolVersion: str, @std.Json(raw) capabilities: str, serverInfo: Server, instructions: str }
+
+const CAPABILITIES: str = r#"{"tools":{}}"#
+
+fn discovered(asked: Asked, about: About) -> Message {
+    let server = std.json.encode(Server { name: about.name.clone(), version: about.version.clone() })
+    let result = Discovered {
+        supportedVersions: supported(), capabilities: CAPABILITIES, _meta: "{\"io.modelcontextprotocol/serverInfo\":$server}",
+        instructions: about.instructions.clone(), ttlMs: 300_000, cacheScope: "public",
+    }
+    .Known { answer: done(asked, std.json.encode(result)) }
+}
+
+/// Answers with the version that was asked for, or with the last of the older ones.
+fn initialized(asked: Asked, wanted: str, about: About) -> Message {
+    let version = if is_older(wanted) { wanted.clone() } else { OLDER[0].clone() }
+    let result = Initialized {
+        protocolVersion: version, capabilities: CAPABILITIES, serverInfo: Server { name: about.name.clone(), version: about.version.clone() },
+        instructions: about.instructions.clone(),
+    }
+    .Known { answer: done(asked, std.json.encode(result)) }
+}
+
+fn supported() -> Vec<str> {
+    let all = [CURRENT.clone()]
+    for version in OLDER { all.push(version.clone()) }
+    all
+}
+
+@derive(std.Json)
+struct Unsupported { supported: Vec<str>, requested: str }
+
+fn unsupported(id: str, said: str) -> Message {
+    let data = std.json.encode(Unsupported { supported: supported(), requested: said.clone() })
+    .Known { answer: error(400, id, UNSUPPORTED_VERSION, "Unsupported protocol version", data) }
+}
+
+fn wrong(asked: Asked, message: str) -> Message { failed(if asked.is_current { 400 } else { 200 }, asked.id, INVALID_PARAMS, message) }
+
+fn failed(status: u16, id: str, code: i64, message: str) -> Message { .Known { answer: error(status, id, code, message, "") } }
+
+@derive(std.Json)
+struct Problem { code: i64, message: str }
+
+/// `data` is JSON, or empty.
+fn error(status: u16, id: str, code: i64, message: str, data: str) -> Answer {
+    let problem = std.json.encode(Problem { code, message: message.clone() })
+    if !data.is_empty() { problem = "${problem[0..problem.len() - 1]},\"data\":$data}" }
+    Answer { status, body: "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":$problem}" }
+}
+
+fn text_at(value: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = value.get_view(key) else { return .None }
+    found.as_str()
+}
+
+fn params_text(params: Option<view std.json.Value>, key: str) -> Option<str> {
+    let .Some(all) = params else { return .None }
+    text_at(all, key)
+}
+
+fn said_version(params: Option<view std.json.Value>) -> Option<str> {
+    let .Some(all) = params else { return .None }
+    let .Some(meta) = all.get_view("_meta") else { return .None }
+    text_at(meta, VERSION_KEY)
+}
+
+/// Names that don't fit in a header come as `=?base64?...?=`.
+fn decoded(name: Option<str>) -> Option<str> {
+    let .Some(text) = name else { return .None }
+    if text.len() < 11 || !text.starts_with("=?base64?") || !text.ends_with("?=") { return .Some(text.clone()) }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(text[9..text.len() - 2]), .Standard) ?? return .None
+    let plain = std.text.from_utf8_slice(bytes) ?? return .None
+    .Some(plain)
+}
+
+fn is_older(version: str) -> bool {
+    for older in OLDER { if older == version { return true } }
+    false
+}

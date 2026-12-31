@@ -1,0 +1,89 @@
+namespace vial.web
+
+@derive(Eq, Show)
+pub struct DocumentOptions {
+    pub title: str,
+    pub head_script: str,
+}
+
+@derive(std.Json)
+priv struct InertiaPage<P> {
+    component: str,
+    props: P,
+    url: str,
+    version: str,
+}
+
+pub fn inertia_render<P: std.Json>(
+    req: http.Request,
+    component: str,
+    move props: P,
+    opts: DocumentOptions,
+) -> http.Response needs { Assets } {
+    let assets = Assets.current()
+    let url = page_url(req)
+    let visit = match req.header("X-Inertia") {
+        .Some(v) => v.eq_ignore_ascii_case("true"),
+        .None => false,
+    }
+
+    if visit && req.method() == .Get {
+        let client_ver = req.header("X-Inertia-Version") ?? ""
+        if client_ver != assets.version {
+            return http.Response.empty(409)
+                .with_header("X-Inertia-Location", url)
+                .with_header("Vary", "X-Inertia")
+        }
+    }
+
+    let page = InertiaPage {
+        component: component.clone(),
+        props: move props,
+        url,
+        version: assets.version.clone(),
+    }
+    let res = if visit {
+        http.Response.json(200, page).with_header("X-Inertia", "true")
+    } else {
+        let html = render_document(std.json.encode(page), assets.tags, opts)
+        http.Response.text(200, move html).with_content_type("text/html; charset=utf-8")
+    }
+    res.with_header("Vary", "X-Inertia")
+}
+
+/// Redirects the browser to `location`, using a 409 `X-Inertia-Location` for Inertia visits.
+pub fn inertia_redirect(req: http.Request, location: str) -> http.Response {
+    if req.header("X-Inertia") is .Some(_) {
+        return http.Response.empty(409).with_header("X-Inertia-Location", location)
+    }
+    http.Response.empty(303).with_header("Location", location)
+}
+
+priv fn page_url(req: http.Request) -> str {
+    let path = std.text.from_utf8_slice(req.path()) ?? "/"
+    let query = std.text.from_utf8_slice(req.query()) ?? ""
+    if query.is_empty() { path } else { "$path?$query" }
+}
+
+priv fn escape_html_text(text: str) -> str {
+    text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+}
+
+priv fn render_document(page_json: str, tags: str, opts: DocumentOptions) -> str {
+    let safe_page = page_json.replace("<", "\\u003c")
+    let title = escape_html_text(opts.title)
+    let head_block = if opts.head_script.is_empty() {
+        ""
+    } else {
+        "\n${opts.head_script}"
+    }
+    let tags_block = if tags.is_empty() {
+        ""
+    } else {
+        "\n$tags"
+    }
+    "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">$head_block\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>$title</title>$tags_block\n</head>\n<body>\n<script data-page=\"app\" type=\"application/json\">$safe_page</script>\n<div id=\"app\"></div>\n</body>\n</html>\n"
+}

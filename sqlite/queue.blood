@@ -1,0 +1,83 @@
+/// One SQLite connection shared across tasks via a channel queue. SQLite has one writer anyway,
+/// and without shared memory (unavailable on network filesystems), concurrent connections contend.
+namespace vial.sqlite
+
+/// A statement queued for the database task, along with its one-shot reply sink.
+pub linear struct Statement {
+    priv kind: sql.BatchKind,
+    priv text: str,
+    priv params: Vec<sql.Val>,
+    priv id: u64,
+    priv answer: std.sync.Sink<Result<sql.BatchOut, sql.Error>>,
+}
+
+/// Queue of SQL statements waiting for the single SQLite connection.
+pub shareable service Database {
+    /// Runs a statement on the connection task and waits for its result.
+    fn run(kind: sql.BatchKind, text: str, params: [sql.Val], id: u64) -> sql.BatchOut fails { sql.Error }
+    /// Returns the next statement to execute, or `.None` once closed.
+    fn next() -> Option<Statement>
+    fn close()
+}
+
+pub layer Database.Queue: Database {
+    let waiting: std.sync.Channel<Statement> = std.sync.Channel.new<Statement>(0)
+    defer end(move waiting)
+
+    fn run(kind: sql.BatchKind, text: str, params: [sql.Val], id: u64) -> sql.BatchOut fails { sql.Error } {
+        let answers: std.sync.Channel<Result<sql.BatchOut, sql.Error>> = std.sync.Channel.new<Result<sql.BatchOut, sql.Error>>(1)
+        defer std.sync.Channel.release(move answers)
+        let statement = Statement { kind, text: text.clone(), params: params.to_vec(), id, answer: answers.sink() }
+        match waiting.send(move statement) {
+            .Ok(_) => {}
+            .Err(unsent) => {
+                match move unsent {
+                    .Full { item } => drop(move item),
+                    .Closed { item } => drop(move item),
+                }
+                fail .Connection
+            }
+        }
+        let answer = answers.recv() catch { _ => fail .Connection }
+        (move answer)?
+    }
+    fn next() -> Option<Statement> { let next: Option<Statement> = try waiting.recv(); move next }
+    fn close() { waiting.close() }
+}
+
+/// Sets `journal_mode = DELETE`, avoiding WAL shared memory which network filesystems do not support.
+pub fn enable_network_safe_mode() needs { sql.sqlite.Sqlite } fails { sql.Error } {
+    sql.sqlite.Sqlite.pragma_exec("journal_mode = DELETE")?
+}
+
+/// Executes queued statements on the single `sql.Db` connection until `Database.close()` is called.
+pub fn serve() needs { Database, sql.Db } {
+    while Database.next() is .Some(statement) {
+        let Statement { kind, text, params, id, answer } = move statement
+        let _ = answer.send(try sql.Db.run(.Auto, kind, text, params, id))
+        std.sync.Sink.release(move answer)
+    }
+}
+
+/// `sql.Db` adapter for worker/background tasks without direct connection ownership.
+/// Statements run individually in `.Auto` mode (no multi-statement transactions).
+pub layer Shared: sql.Db needs { Database } {
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if tx != .Auto { fail .Usage }
+        Database.run(kind, s, params, stmt_id)?
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail .Usage }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail .Usage }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail .Usage }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail .Usage }
+}
+
+priv fn drop(move statement: Statement) {
+    let Statement { answer, .. } = move statement
+    std.sync.Sink.release(move answer)
+}
+
+priv fn end(move waiting: std.sync.Channel<Statement>) {
+    std.sync.Channel.close_drain(move waiting) { move statement => drop(move statement) }
+}

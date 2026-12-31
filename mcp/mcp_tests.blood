@@ -1,0 +1,88 @@
+namespace vial.mcp
+
+const NOW: str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#
+
+fn about() -> About { About { name: "app", version: "1", instructions: "Be nice" } }
+
+/// `status body` of an answer that is known already, or what is asked for.
+fn said(body: str, version: str, method: str, name: str) -> str {
+    match read(std.bytes.of_str(body), Headers { version: header(version), method: header(method), name: header(name) }, about()) {
+        .Known { answer } => "${answer.status} ${answer.body}",
+        .ListTools { asked } => "list ${asked.id} ${asked.is_current}",
+        .CallTool { asked, name: tool_name, arguments } => "call ${asked.id} ${asked.is_current} $tool_name ${std.json.encode(arguments)}",
+    }
+}
+
+/// A message of the current version, with the headers it needs.
+fn current(method: str, params: str) -> str {
+    said("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":{$params$NOW}}", "2026-07-28", method, "list")
+}
+
+test "the current version needs no handshake" {
+    assert current("tools/list", "") == "list 7 true"
+    assert current("tools/call", r#""name":"list","arguments":{"path":"/"},"#) == r#"call 7 true list {"path":"/"}"#
+    assert current("tools/call", r#""name":"list","#) == "call 7 true list {}"
+    let found = current("server/discover", "")
+    assert found.starts_with(r#"200 {"jsonrpc":"2.0","id":7,"result":{"resultType":"complete","#)
+    assert found.contains(r#""supportedVersions":["2026-07-28","2025-11-25","#)
+    assert current("nothing", "").starts_with("404 ") && current("nothing", "").contains("-32601")
+    assert current("initialize", "").starts_with("404 ")
+}
+
+test "headers have to say the same as the message" {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"list\",$NOW}}"
+    assert said(body, "2026-07-28", "tools/call", "list").starts_with("call")
+    assert said(body, "2026-07-28", "tools/call", "=?base64?bGlzdA==?=").starts_with("call")
+    for (version, method, name) in [
+        ("", "tools/call", "list"), ("2025-11-25", "tools/call", "list"), ("2026-07-28", "", "list"), ("2026-07-28", "tools/list", "list"),
+        ("2026-07-28", "tools/call", ""), ("2026-07-28", "tools/call", "trash"), ("2026-07-28", "tools/call", "=?base64?!?="),
+    ] {
+        let answer = said(body, version, method, name)
+        assert answer.starts_with("400 ") && answer.contains("-32020")
+    }
+    assert said(r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#, "2026-07-28", "tools/list", "").contains("-32020")
+}
+
+test "the current version wants to know what the client can do" {
+    let body = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#
+    let answer = said(body, "2026-07-28", "tools/list", "")
+    assert answer.starts_with("400 ") && answer.contains("-32602")
+}
+
+test "a version that isn't known is refused, with those that are" {
+    let body = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2030-01-01"}}}"#
+    let answer = said(body, "2030-01-01", "tools/list", "")
+    assert answer.starts_with("400 ") && answer.contains("-32022") && answer.contains(r#""requested":"2030-01-01""#)
+    assert said(r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#, "2024-01-01", "", "").contains("-32022")
+}
+
+test "older clients begin with a handshake" {
+    let hello = r#"{"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}"#
+    let answer = said(hello, "", "", "")
+    assert answer.starts_with(r#"200 {"jsonrpc":"2.0","id":"a","result":{"protocolVersion":"2025-06-18","#)
+    assert said(hello.replace("2025-06-18", "2020-01-01"), "", "", "").contains(r#""protocolVersion":"2025-11-25""#)
+    assert said(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, "2025-06-18", "", "") == "202 "
+    assert said(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#, "2025-06-18", "", "") == r#"200 {"jsonrpc":"2.0","id":1,"result":{}}"#
+    assert said(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, "2025-06-18", "", "") == "list 1 false"
+    assert said(r#"{"jsonrpc":"2.0","id":1,"method":"nothing"}"#, "", "", "").starts_with("200 ")
+}
+
+test "what isn't a message is refused" {
+    for body in ["", "{", "[]", "7", "{}", r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#, r#"{"id":null,"method":"ping"}"#, r#"{"id":{},"method":"ping"}"#, r#"{"id":1}"#, r#"{"id":1,"method":5}"#] {
+        assert "$body ${said(body, "", "", "")}".starts_with("$body 400 ")
+    }
+    assert said(r#"{"id":1,"method":"tools/call"}"#, "", "", "").contains("-32602")
+    assert said(r#"{"id":1,"method":"tools/call","params":[]}"#, "", "", "").contains("-32602")
+}
+
+test "answers have what each version wants" {
+    let now = Asked { id: "7", is_current: true }
+    let before = Asked { id: "7", is_current: false }
+    assert listed(now, "[]").body == r#"{"jsonrpc":"2.0","id":7,"result":{"resultType":"complete","tools":[],"ttlMs":300000,"cacheScope":"private"}}"#
+    assert listed(before, "[]").body == r#"{"jsonrpc":"2.0","id":7,"result":{"tools":[]}}"#
+    assert called(now, [content(.Text { text: "a\"b" })], true).body == r#"{"jsonrpc":"2.0","id":7,"result":{"resultType":"complete","content":[{"type":"text","text":"a\"b"}],"isError":true}}"#
+    let picture = content(.Image { data: "aGk=", mime: "image/png" })
+    assert called(before, [picture], false).body == r#"{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"image","data":"aGk=","mimeType":"image/png"}],"isError":false}}"#
+}
+
+fn header(text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text.clone()) } }

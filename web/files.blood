@@ -1,0 +1,294 @@
+namespace vial.web
+
+/// Where the built web client files live.
+pub shareable service WebFiles {
+    fn dir() -> str
+}
+
+pub layer WebFiles.In(path: str): WebFiles {
+    fn dir() -> str { path.clone() }
+}
+
+@derive(Eq, Show)
+pub struct StaticOptions {
+    pub root_dir: str,
+    pub index_file: Option<str> = .Some("index.html"),
+    pub immutable_prefix: Option<str> = .None,
+    pub fallback_not_found: bool = true,
+}
+
+/// Formats an RFC 5987 `Content-Disposition` value with both an ASCII fallback `filename` and `filename*`.
+pub fn content_disposition(how: str, name: str) -> str {
+    let plain = ""
+    let coded = ""
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        let is_letter = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9')
+        if is_letter || byte == '.' || byte == '-' || byte == '_' {
+            plain.push(name[i..i + 1])
+            coded.push(name[i..i + 1])
+        } else {
+            // One placeholder per UTF-8 code point, not per byte.
+            if byte < 128 || byte >= 192 { plain.push(if byte == ' ' { " " } else { "_" }) }
+            coded.push("%")
+            coded.push(std.text.to_hex([byte]))
+        }
+    }
+    "$how; filename=\"$plain\"; filename*=UTF-8''$coded"
+}
+
+priv fn not_found_response() -> http.Response {
+    http.Response.text(404, "404 page not found\n")
+        .with_content_type("text/plain; charset=utf-8")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+priv fn normalize_dir_prefix(prefix: str) -> str {
+    let start: u64 = 0
+    while start < prefix.len() && prefix.byte(start) == '/' {
+        start += 1
+    }
+    let end = prefix.len()
+    while end > start && prefix.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if start == end { "" } else { "${prefix[start..end]}/" }
+}
+
+priv fn validate_rel_path(rel_path: str, index_file: Option<str>) -> Option<str> {
+    let trimmed = if rel_path.starts_with("/") {
+        rel_path[1..rel_path.len()].clone()
+    } else {
+        rel_path.clone()
+    }
+    let name = if trimmed.is_empty() {
+        let .Some(idx) = index_file else { return .None }
+        idx
+    } else {
+        trimmed
+    }
+
+    if name.is_empty() { return .None }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 0 || b == '\\' { return .None }
+    }
+
+    let parts = name.split("/")
+    let decoded_parts: Vec<str> = []
+    for part in parts {
+        if part.is_empty() { return .None }
+        let dec = ""
+        if (try std.url.decode_segment(part, mut dec)).is_err() { return .None }
+        if dec.is_empty() || dec == "." || dec == ".." || dec.starts_with(".") {
+            return .None
+        }
+        for i in 0..dec.len() {
+            let b = dec.byte(i)
+            if b == 0 || b == '/' || b == '\\' { return .None }
+        }
+        decoded_parts.push(move dec)
+    }
+
+    .Some(std.text.join(decoded_parts, "/"))
+}
+
+priv fn is_ascii_hash_char(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn is_lower_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+/// Matches `-[A-Za-z0-9_-]{8,}\.[a-z0-9]+$` at the end of a file name.
+priv fn is_hashed_asset(name: str) -> bool {
+    let n = name.len()
+    let last_slash: u64 = 0
+    let has_slash = false
+    let last_dot: u64 = 0
+    let has_dot = false
+    for i in 0..n {
+        let b = name.byte(i)
+        if b == '/' {
+            last_slash = i
+            has_slash = true
+            has_dot = false
+        } else if b == '.' {
+            last_dot = i
+            has_dot = true
+        }
+    }
+    if !has_dot || last_dot + 1 >= n { return false }
+    for i in (last_dot + 1)..n {
+        if !is_lower_alnum(name.byte(i)) { return false }
+    }
+    let base_start = if has_slash { last_slash + 1 } else { 0 }
+    if last_dot <= base_start + 8 { return false }
+
+    // Find the earliest position in stem from which all remaining stem bytes are hash chars,
+    // and check if any `-` exists at least 8 bytes before `last_dot`.
+    let scan = last_dot
+    while scan > base_start && is_ascii_hash_char(name.byte(scan - 1)) {
+        scan -= 1
+    }
+    // Any `-` in [scan .. last_dot - 8] satisfies `-[A-Za-z0-9_-]{8,}`.
+    let limit = last_dot - 8
+    let i = scan
+    while i < limit {
+        if name.byte(i) == '-' { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn mime_for_name(name: str) -> Option<str> {
+    let n = name.len()
+    let dot: u64 = 0
+    let has_dot = false
+    for i in 0..n {
+        let b = name.byte(i)
+        if b == '/' {
+            has_dot = false
+        } else if b == '.' {
+            dot = i
+            has_dot = true
+        }
+    }
+    if !has_dot || dot + 1 >= n { return .None }
+    let ext_raw = name[dot..n]
+    let buf = std.bytes.Bytes.with_capacity(ext_raw.len())
+    for i in 0..ext_raw.len() {
+        let b = ext_raw.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            buf.push_byte(b + 32)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    let ext = buf.to_str() ?? return .None
+    match ext {
+        ".avif" => .Some("image/avif"),
+        ".css" => .Some("text/css; charset=utf-8"),
+        ".gif" => .Some("image/gif"),
+        ".htm" => .Some("text/html; charset=utf-8"),
+        ".html" => .Some("text/html; charset=utf-8"),
+        ".ico" => .Some("image/x-icon"),
+        ".jpeg" => .Some("image/jpeg"),
+        ".jpg" => .Some("image/jpeg"),
+        ".js" => .Some("text/javascript; charset=utf-8"),
+        ".json" => .Some("application/json"),
+        ".mjs" => .Some("text/javascript; charset=utf-8"),
+        ".pdf" => .Some("application/pdf"),
+        ".png" => .Some("image/png"),
+        ".svg" => .Some("image/svg+xml"),
+        ".txt" => .Some("text/plain; charset=utf-8"),
+        ".wasm" => .Some("application/wasm"),
+        ".webp" => .Some("image/webp"),
+        ".xml" => .Some("text/xml; charset=utf-8"),
+        _ => match std.mime.from_extension(ext) {
+            .Some(ct) => if ct.starts_with("text/") { .Some("$ct; charset=utf-8") } else { .Some(ct) },
+            .None => .None,
+        },
+    }
+}
+
+priv fn build_file_response(
+    is_head: bool,
+    full_path: str,
+    rel_name: str,
+    immutable: bool,
+) -> Option<http.Response> needs { std.sys.Fs } {
+    let st = (try std.sys.Fs.stat(full_path)).ok() ?? return .None
+    if st.kind != .File { return .None }
+
+    let cache = if immutable {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    }
+
+    if is_head {
+        let ct = match mime_for_name(rel_name) {
+            .Some(m) => m,
+            .None => {
+                let bs = (try std.sys.Fs.read(full_path)).ok() ?? return .None
+                std.mime.sniff(bs.view_of())
+            },
+        }
+        let res = http.Response {
+            status: 200,
+            content_type: ct,
+            headers: "",
+            body: .SizedEmpty(st.len),
+        }
+        return .Some(res
+            .with_header("Cache-Control", cache)
+            .with_header("X-Content-Type-Options", "nosniff"))
+    }
+
+    let bytes = (try std.sys.Fs.read(full_path)).ok() ?? return .None
+    let ct = match mime_for_name(rel_name) {
+        .Some(m) => m,
+        .None => std.mime.sniff(bytes.view_of()),
+    }
+    let res = http.Response.bytes(200, move bytes)
+        .with_content_type(ct)
+        .with_header("Cache-Control", cache)
+        .with_header("X-Content-Type-Options", "nosniff")
+    .Some(move res)
+}
+
+pub fn serve_file(req: http.Request, rel_path: str, opts: StaticOptions) -> http.Response needs { std.sys.Fs } {
+    let is_head = match req.method() {
+        .Get => false,
+        .Head => true,
+        _ => return http.Response.wrong_method("GET, HEAD"),
+    }
+
+    let .Some(clean_name) = validate_rel_path(rel_path, opts.index_file) else {
+        return not_found_response()
+    }
+
+    let root = opts.root_dir
+    let root_end = root.len()
+    while root_end > 0 && root.byte(root_end - 1) == '/' {
+        root_end -= 1
+    }
+    let clean_root = root[0..root_end]
+    let full_path = if clean_root.is_empty() {
+        clean_name.clone()
+    } else {
+        "$clean_root/$clean_name"
+    }
+
+    let under_immutable = match opts.immutable_prefix {
+        .Some(prefix) => {
+            let norm = normalize_dir_prefix(prefix)
+            !norm.is_empty() && clean_name.starts_with(norm)
+        },
+        .None => false,
+    }
+    let immutable = under_immutable && is_hashed_asset(clean_name)
+
+    if build_file_response(is_head, full_path, clean_name, immutable) is .Some(res) {
+        return res
+    }
+
+    if !opts.fallback_not_found && !under_immutable {
+        if opts.index_file is .Some(idx) {
+            if validate_rel_path(idx, .None) is .Some(clean_idx) {
+                let idx_path = if clean_root.is_empty() {
+                    clean_idx.clone()
+                } else {
+                    "$clean_root/$clean_idx"
+                }
+                if build_file_response(is_head, idx_path, clean_idx, false) is .Some(res) {
+                    return res
+                }
+            }
+        }
+    }
+
+    not_found_response()
+}

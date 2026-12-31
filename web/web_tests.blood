@@ -1,0 +1,480 @@
+namespace vial.web
+
+@derive(std.Json)
+priv struct SampleProps {
+    greeting: str,
+}
+
+priv fn body_text(res: http.Response) -> str {
+    match res.body {
+        .Text(t) => t.clone(),
+        .Bytes(bs) => std.text.from_utf8_slice(bs.view_of()) ?? "",
+        _ => "",
+    }
+}
+
+priv fn make_request(method: http.Method, target: str, headers: str = "", body: str = "") -> http.Request fails { std.Malformed } {
+    let m = match method {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Patch => "PATCH",
+        .Options => "OPTIONS",
+        .Connect => "CONNECT",
+        .Trace => "TRACE",
+        .Query => "QUERY",
+    }
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(m)
+    rx.push_byte(' ')
+    rx.push_str(target)
+    rx.push_str(" HTTP/1.1\r\n")
+    if !headers.is_empty() {
+        rx.push_str(headers)
+        if !headers.ends_with("\r\n") {
+            rx.push_str("\r\n")
+        }
+    }
+    if !body.is_empty() {
+        rx.push_str("Content-Length: ")
+        rx.push_u64(body.len())
+        rx.push_str("\r\n")
+    }
+    rx.push_str("\r\n")
+    if !body.is_empty() {
+        rx.push_str(body)
+    }
+    let scan: u64 = 0
+    match http.next_request(rx.view_of(), mut scan, rx.len() + 64) {
+        .Whole { req: wire } => http.Request.from_wire(wire, move rx),
+        _ => fail std.Malformed { at: 0 },
+    }
+}
+
+test "refusal maps every kind to status and no-store json, and problem_json formats structured problems" {
+    let cases: Vec<(RefusalKind, u16)> = [
+        (.Invalid, 400),
+        (.Forbidden, 403),
+        (.NotFound, 404),
+        (.MethodNotAllowed, 405),
+        (.Conflict, 409),
+        (.UnsupportedMediaType, 415),
+        (.Unprocessable, 422),
+        (.TooManyRequests, 429),
+        (.BadGateway, 502),
+        (.Unavailable, 503),
+    ]
+    for pair in cases {
+        let (kind, expected_status) = pair
+        let r = Refusal { kind, message: "nope" }
+        let res = refusal_json(r)
+        assert res.status == expected_status
+        assert res.content_type == "application/json"
+        assert res.header("Cache-Control") == .Some("no-store")
+        assert body_text(res) == r#"{"error":"nope"}"#
+
+        let txt = refusal_text(Refusal { kind, message: "plain nope" })
+        assert txt.status == expected_status
+        assert txt.content_type == "text/plain; charset=utf-8"
+        assert txt.header("X-Content-Type-Options") == .Some("nosniff")
+        assert txt.header("Cache-Control") == .Some("no-store")
+        assert body_text(txt) == "plain nope\n"
+    }
+
+    let prob = problem_json(404, "not_found", "It isn't there")
+    assert prob.status == 404
+    assert prob.content_type == "application/problem+json"
+    assert body_text(prob) == r#"{"code":"not_found","status":404,"detail":"It isn't there"}"#
+}
+
+test "inertia renders html on first visit, json on X-Inertia, 409 on stale version, and redirects" {
+    let fe = Frontend {
+        tags: "<script type=\"module\" src=\"/assets/app-12345678.js\"></script>",
+        version: "v1",
+    }
+    let opts = DocumentOptions {
+        title: "App — Page & <Setup>",
+        head_script: "<script>window.__prefs=1</script>",
+    }
+
+    provide { Assets.Of(fe) } {
+        let first_req = make_request(.Get, "/items?tab=1", "Host: localhost:8091\r\n")?
+        let first = inertia_render(first_req, "Items/Index", SampleProps { greeting: "</script><script>alert(1)</script>" }, opts)
+        assert first.status == 200
+        assert first.content_type == "text/html; charset=utf-8"
+        assert first.header("Vary") == .Some("X-Inertia")
+        let html = body_text(first)
+        assert html.contains("<title>App — Page &amp; &lt;Setup&gt;</title>")
+        assert html.contains("<script>window.__prefs=1</script>")
+        assert html.contains("<script data-page=\"app\" type=\"application/json\">")
+        assert html.contains("\\u003c/script>")
+        assert !html.contains("alert(1)</script>")
+        assert html.contains("/assets/app-12345678.js")
+
+        let visit_req = make_request(
+            .Get,
+            "/items?tab=1",
+            "Host: localhost:8091\r\nX-Inertia: true\r\nX-Inertia-Version: v1\r\n",
+        )?
+        let visit = inertia_render(visit_req, "Items/Index", SampleProps { greeting: "hello" }, opts)
+        assert visit.status == 200
+        assert visit.content_type == "application/json"
+        assert visit.header("X-Inertia") == .Some("true")
+        assert visit.header("Vary") == .Some("X-Inertia")
+        assert body_text(visit) == r#"{"component":"Items/Index","props":{"greeting":"hello"},"url":"/items?tab=1","version":"v1"}"#
+
+        let stale_req = make_request(
+            .Get,
+            "/items?tab=1",
+            "Host: localhost:8091\r\nX-Inertia: true\r\nX-Inertia-Version: v0\r\n",
+        )?
+        let stale = inertia_render(stale_req, "Items/Index", SampleProps { greeting: "hello" }, opts)
+        assert stale.status == 409
+        assert stale.header("X-Inertia-Location") == .Some("/items?tab=1")
+        assert stale.header("Vary") == .Some("X-Inertia")
+
+        let plain_redir = inertia_redirect(first_req, "/login")
+        assert plain_redir.status == 303
+        assert plain_redir.header("Location") == .Some("/login")
+
+        let visit_redir = inertia_redirect(visit_req, "/login")
+        assert visit_redir.status == 409
+        assert visit_redir.header("X-Inertia-Location") == .Some("/login")
+    }
+}
+
+test "assets_built reads vite manifest and hashes version" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("dist/.vite")?
+        std.sys.write_text("dist/.vite/manifest.json", """
+        {"src/app.ts": {"file": "assets/app-Ab12cd34.js", "isEntry": true, "css": ["assets/app-Ef56gh78.css"]}}
+        """)?
+        let built1 = assets_built("dist", "src/app.ts", "")?
+        assert built1.tags.contains("<script type=\"module\" src=\"/assets/app-Ab12cd34.js\"></script>")
+        assert built1.tags.contains("<link rel=\"stylesheet\" href=\"/assets/app-Ef56gh78.css\">")
+        assert !built1.version.is_empty()
+        assert built1.version.len() == 64
+
+        std.sys.write_text("dist/.vite/manifest.json", """
+        {"src/app.ts": {"file": "assets/app-Zz99yy88.js", "isEntry": true, "css": ["assets/app-Ef56gh78.css"]}}
+        """)?
+        let built2 = assets_built("dist", "src/app.ts", "")?
+        assert built2.version != built1.version
+
+        assert (try assets_built("missing/dir", "src/app.ts", "")).is_err()
+    }
+
+    let dev = assets_dev("http://localhost:5191/", "src/app.ts")
+    assert dev.version == "dev"
+    assert dev.tags.contains("src=\"http://localhost:5191/@vite/client\"")
+    assert dev.tags.contains("src=\"http://localhost:5191/src/app.ts\"")
+}
+
+test "serve_file rejects traversal, dotfiles, directories, non-GET/HEAD, and sets immutable cache on hashed assets" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("public/web/assets")?
+        std.sys.Fs.make_dir_all("public/web/.git")?
+        std.sys.write_text("public/outside.txt", "secret")?
+        std.sys.write_text("public/web/index.html", "<!doctype html><html></html>")?
+        std.sys.write_text("public/web/assets/app-Ab12cd34.js", "console.log(1)")?
+        std.sys.write_text("public/web/assets/plain.js", "console.log(2)")?
+        std.sys.write_text("public/web/.env", "SECRET=1")?
+        std.sys.write_text("public/web/.git/HEAD", "ref: refs/heads/main")?
+
+        let opts = StaticOptions {
+            root_dir: "public/web",
+            index_file: .Some("index.html"),
+            immutable_prefix: .Some("assets/"),
+            fallback_not_found: true,
+        }
+
+        // Traversal rejected
+        let r_trav = serve_file(make_request(.Get, "/../outside.txt", "Host: localhost\r\n")?, "/../outside.txt", opts)
+        assert r_trav.status == 404
+
+        let r_trav2 = serve_file(make_request(.Get, "/assets/../../outside.txt", "Host: localhost\r\n")?, "/assets/../../outside.txt", opts)
+        assert r_trav2.status == 404
+
+        let r_trav_enc = serve_file(make_request(.Get, "/%2e%2e/outside.txt", "Host: localhost\r\n")?, "/%2e%2e/outside.txt", opts)
+        assert r_trav_enc.status == 404
+
+        // Dotfiles rejected
+        let r_env = serve_file(make_request(.Get, "/.env", "Host: localhost\r\n")?, "/.env", opts)
+        assert r_env.status == 404
+
+        let r_git = serve_file(make_request(.Get, "/.git/HEAD", "Host: localhost\r\n")?, "/.git/HEAD", opts)
+        assert r_git.status == 404
+
+        // Directories rejected
+        let r_dir = serve_file(make_request(.Get, "/assets", "Host: localhost\r\n")?, "/assets", opts)
+        assert r_dir.status == 404
+
+        let r_dir_slash = serve_file(make_request(.Get, "/assets/", "Host: localhost\r\n")?, "/assets/", opts)
+        assert r_dir_slash.status == 404
+
+        // Missing hashed asset returns real 404 (no index.html fallback)
+        let r_missing = serve_file(
+            make_request(.Get, "/assets/obsolete-Ab12cd34.js", "Host: localhost\r\n")?,
+            "/assets/obsolete-Ab12cd34.js",
+            opts,
+        )
+        assert r_missing.status == 404
+        assert !body_text(r_missing).contains("<!doctype html>")
+
+        // Non-GET/HEAD rejected with 405
+        let r_post = serve_file(make_request(.Post, "/", "Host: localhost\r\n")?, "/", opts)
+        assert r_post.status == 405
+
+        // Hashed asset gets immutable cache + JS MIME + nosniff
+        let r_asset = serve_file(
+            make_request(.Get, "/assets/app-Ab12cd34.js", "Host: localhost\r\n")?,
+            "/assets/app-Ab12cd34.js",
+            opts,
+        )
+        assert r_asset.status == 200
+        assert r_asset.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+        assert r_asset.content_type == "text/javascript; charset=utf-8"
+        assert r_asset.header("X-Content-Type-Options") == .Some("nosniff")
+        assert body_text(r_asset) == "console.log(1)"
+
+        // Unhashed file under assets/ stays no-cache
+        let r_plain = serve_file(
+            make_request(.Get, "/assets/plain.js", "Host: localhost\r\n")?,
+            "/assets/plain.js",
+            opts,
+        )
+        assert r_plain.status == 200
+        assert r_plain.header("Cache-Control") == .Some("no-cache")
+        assert r_plain.content_type == "text/javascript; charset=utf-8"
+
+        // Root serves index.html with no-cache
+        let r_root = serve_file(make_request(.Get, "/", "Host: localhost\r\n")?, "/", opts)
+        assert r_root.status == 200
+        assert r_root.header("Cache-Control") == .Some("no-cache")
+        assert r_root.content_type == "text/html; charset=utf-8"
+        assert r_root.header("X-Content-Type-Options") == .Some("nosniff")
+        assert body_text(r_root) == "<!doctype html><html></html>"
+
+        // HEAD succeeds with headers and no body bytes
+        let r_head = serve_file(make_request(.Head, "/", "Host: localhost\r\n")?, "/", opts)
+        assert r_head.status == 200
+        assert r_head.header("Cache-Control") == .Some("no-cache")
+        assert r_head.content_type == "text/html; charset=utf-8"
+        assert r_head.body is .SizedEmpty(_)
+    }
+}
+
+test "content_disposition encodes ascii fallback and UTF-8 filename*" {
+    assert content_disposition("inline", "report.pdf") == "inline; filename=\"report.pdf\"; filename*=UTF-8''report.pdf"
+    assert content_disposition("attachment", "a\"\r\nX: é.txt") == "attachment; filename=\"a___X_ _.txt\"; filename*=UTF-8''a%22%0d%0aX%3a%20%c3%a9.txt"
+}
+
+test "clean_path_redirect handles dot segments and double slashes without collapsing trailing slashes" {
+    let .Some(r1) = clean_path_redirect("/a//b") else { assert false; return }
+    assert r1.status == 301
+    assert r1.header("Location") == .Some("/a/b")
+
+    let .Some(r2) = clean_path_redirect("/a/../b") else { assert false; return }
+    assert r2.status == 301
+    assert r2.header("Location") == .Some("/b")
+
+    let .Some(r3) = clean_path_redirect("/a/./b") else { assert false; return }
+    assert r3.status == 301
+    assert r3.header("Location") == .Some("/a/b")
+
+    let .Some(r4) = clean_path_redirect("/a//b/") else { assert false; return }
+    assert r4.status == 301
+    assert r4.header("Location") == .Some("/a/b/")
+
+    assert clean_path_redirect("/api/items/") is .None
+    assert clean_path_redirect("/api/items") is .None
+    assert clean_path_redirect("/") is .None
+}
+
+test "origin guards enforce same-origin, optional origin, configured origin, and reject invalid X-Forwarded-Proto" {
+    let no_origin = make_request(.Post, "/api/items", "Host: app.example.test\r\n")?
+    assert check_origin_if_present(no_origin).is_ok()
+
+    let opt_https = make_request(.Post, "/api/items", "Host: app.example.test\r\nOrigin: https://app.example.test\r\n")?
+    assert check_origin_if_present(opt_https).is_ok()
+
+    let opt_bad = make_request(.Post, "/api/items", "Host: app.example.test\r\nOrigin: https://evil.example.test\r\n")?
+    match check_origin_if_present(opt_bad) {
+        .Err(Refusal { kind: .Forbidden, .. }) => (),
+        _ => assert false,
+    }
+
+    let bad_proto = make_request(
+        .Post,
+        "/api/items",
+        "Host: localhost:8091\r\nOrigin: http://localhost:8091\r\nX-Forwarded-Proto: ftp\r\n",
+    )?
+    match check_same_origin(bad_proto) {
+        .Err(Refusal { kind: .Forbidden, .. }) => (),
+        _ => assert false,
+    }
+
+    let bad_origin = make_request(
+        .Post,
+        "/api/items",
+        "Host: localhost:8091\r\nOrigin: http://evil.example.test\r\n",
+    )?
+    match check_same_origin(bad_origin) {
+        .Err(Refusal { kind: .Forbidden, .. }) => (),
+        _ => assert false,
+    }
+
+    let path_origin = make_request(
+        .Post,
+        "/api/items",
+        "Host: localhost:8091\r\nOrigin: http://localhost:8091/app\r\n",
+    )?
+    match check_same_origin(path_origin) {
+        .Err(Refusal { kind: .Forbidden, .. }) => (),
+        _ => assert false,
+    }
+
+    let ok_https = make_request(
+        .Post,
+        "/api/items",
+        "Host: app.example.test\r\nOrigin: https://app.example.test\r\nX-Forwarded-Proto: https\r\n",
+    )?
+    assert check_same_origin(ok_https).is_ok()
+
+    let cfg_ok = make_request(
+        .Put,
+        "/api/settings",
+        "Host: app.example.test\r\nOrigin: https://app.example.test\r\nX-Forwarded-Proto: https\r\n",
+    )?
+    assert check_configured_origin(cfg_ok, "https://app.example.test", true).is_ok()
+
+    let cfg_bad_host = make_request(
+        .Put,
+        "/api/settings",
+        "Host: 192.0.2.10:8091\r\nOrigin: https://app.example.test\r\nX-Forwarded-Proto: https\r\n",
+    )?
+    match check_configured_origin(cfg_bad_host, "https://app.example.test", true) {
+        .Err(Refusal { kind: .Forbidden, .. }) => (),
+        _ => assert false,
+    }
+
+    let cfg_bad_scheme = make_request(
+        .Put,
+        "/api/settings",
+        "Host: app.example.test\r\nOrigin: https://app.example.test\r\n",
+    )?
+    match check_configured_origin(cfg_bad_scheme, "https://app.example.test", true) {
+        .Err(Refusal { kind: .Forbidden, .. }) => (),
+        _ => assert false,
+    }
+
+    let cfg_no_origin = make_request(
+        .Get,
+        "/api/settings",
+        "Host: app.example.test\r\nX-Forwarded-Proto: https\r\n",
+    )?
+    assert check_configured_origin(cfg_no_origin, "https://app.example.test", false).is_ok()
+    match check_configured_origin(cfg_no_origin, "https://app.example.test", true) {
+        .Err(Refusal { kind: .Forbidden, .. }) => (),
+        _ => assert false,
+    }
+
+    let cfg_case_host = make_request(
+        .Put,
+        "/api/settings",
+        "Host: APP.EXAMPLE.TEST\r\nOrigin: https://App.Example.Test\r\nX-Forwarded-Proto: https\r\n",
+    )?
+    assert check_configured_origin(cfg_case_host, "https://app.example.test", true).is_ok()
+    assert check_configured_origin(cfg_case_host, "https://app.example.test", false).is_ok()
+}
+
+test "is_json_content_type and apply_default_headers work as expected" {
+    let r_json = make_request(.Post, "/api/test", "Host: localhost\r\nContent-Type: application/json\r\n")?
+    assert is_json_content_type(r_json)
+
+    let r_json_charset = make_request(.Post, "/api/test", "Host: localhost\r\nContent-Type: APPLICATION/JSON; charset=utf-8\r\n")?
+    assert is_json_content_type(r_json_charset)
+
+    let r_text = make_request(.Post, "/api/test", "Host: localhost\r\nContent-Type: text/plain\r\n")?
+    assert !is_json_content_type(r_text)
+
+    let r_none = make_request(.Post, "/api/test", "Host: localhost\r\n")?
+    assert !is_json_content_type(r_none)
+
+    let res = http.Response.ok("hi").with_header("Cache-Control", "no-cache")
+    let out = apply_default_headers(move res, [
+        ("Cache-Control", "no-store"),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Referrer-Policy", "no-referrer"),
+    ])
+    assert out.header("Cache-Control") == .Some("no-cache")
+    assert out.header("X-Content-Type-Options") == .Some("nosniff")
+    assert out.header("Referrer-Policy") == .Some("no-referrer")
+}
+
+test "env helpers parse host, port, bool, and required values" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        assert env_host("APP_HOST")? == std.sys.Ipv4Addr.LOCALHOST
+        assert env_port("APP_PORT", 8080)? == 8080
+        assert !env_bool("APP_SECURE", false)?
+        assert (try env_required("APP_ROOT", "is required")).is_err()
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("APP_HOST", "0.0.0.0"), ("APP_PORT", "9000"), ("APP_SECURE", "true"), ("APP_ROOT", "/data")])?) } {
+        assert env_host("APP_HOST")? != std.sys.Ipv4Addr.LOCALHOST
+        assert env_port("APP_PORT", 8080)? == 9000
+        assert env_bool("APP_SECURE", false)?
+        assert env_required("APP_ROOT", "is required")? == "/data"
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("APP_HOST", "nope"), ("APP_PORT", "0"), ("APP_SECURE", "yes")])?) } {
+        assert (try env_host("APP_HOST")).is_err()
+        assert (try env_port("APP_PORT", 8080)).is_err()
+        assert (try env_bool("APP_SECURE", false)).is_err()
+    }
+}
+
+test "server options translate to server and worker configs" {
+    let opts = ServerOptions {
+        host: "127.0.0.1",
+        port: 8091,
+        drain_ms: 2500,
+        worker_threads: 4,
+        max_in_flight: 32,
+        max_body: 4_194_304,
+        idle_ms: 180_000,
+        write_ms: 120_000,
+        max_response_bytes: 4_194_304,
+    }
+    let sc = server_config(opts)?
+    assert sc.addr == http.LOOPBACK
+    assert sc.port == 8091
+    assert sc.drain_ms == 2500
+    assert sc.config.max_body == 4_194_304
+    assert sc.config.idle_ms == 180_000
+    assert sc.config.write_ms == 120_000
+
+    let wc = worker_config(opts)
+    assert wc.workers == 4
+    assert wc.offload.max_in_flight == 32
+    assert wc.max_response_bytes == 4_194_304
+
+    let any_opts = ServerOptions {
+        host: "0.0.0.0",
+        port: 8091,
+        drain_ms: 1000,
+        worker_threads: 2,
+        max_in_flight: 16,
+    }
+    let sc_any = server_config(any_opts)?
+    assert sc_any.addr == http.ANY_ADDR
+
+    let bad_opts = ServerOptions {
+        host: "not-an-ip",
+        port: 8091,
+        drain_ms: 1000,
+        worker_threads: 2,
+        max_in_flight: 16,
+    }
+    assert (try server_config(bad_opts)).is_err()
+}

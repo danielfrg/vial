@@ -1,0 +1,41 @@
+namespace vial.auth
+
+const FREE_ATTEMPTS: u64 = 5
+const WAIT_SECONDS: u64 = 30
+const MAX_KEYS: u64 = 1000
+
+/// Tracks consecutive failed authentication attempts in memory so brute-force attempts throttle.
+pub shareable service Attempts {
+    /// Counts an attempt before checking credentials so concurrent attempts cannot bypass the limit.
+    /// Returns seconds to wait before retrying, or `0` if allowed.
+    fn start(key: str) -> u64
+    fn succeeded(key: str)
+}
+
+priv struct Tried { key: str, count: u64, last_ns: u64 }
+
+pub layer Attempts.InMemory: Attempts needs { std.sys.Clock } {
+    let entries: std.sync.Shared<std.sync.Mutex<Vec<Tried>>> = std.sync.Shared.new_mutex<Vec<Tried>>([])
+
+    fn start(key: str) -> u64 {
+        std.sync.Shared.with_mutex(entries, { mut all => {
+            // Read clock under the lock so an earlier task cannot overwrite a newer timestamp.
+            let now = std.sys.Clock.now()
+            let count = 1u64
+            if all.find_index({ f => f.key == key }) is .Some(i) {
+                let last = all[i].last_ns
+                let passed = if now > last { (now - last) / 1_000_000_000 } else { 0 }
+                if all[i].count >= FREE_ATTEMPTS && passed < WAIT_SECONDS { return WAIT_SECONDS - passed }
+                count = all[i].count + 1
+            }
+            all.retain({ f => f.key != key })
+            if all.len() >= MAX_KEYS { let _ = try all.remove(0) }
+            all.push(Tried { key: key.clone(), count, last_ns: now })
+            0
+        } })
+    }
+
+    fn succeeded(key: str) {
+        std.sync.Shared.with_mutex(entries, { mut all => all.retain({ f => f.key != key }) })
+    }
+}

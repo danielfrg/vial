@@ -1,0 +1,84 @@
+namespace vial.auth
+
+priv fn make_request(headers: str) -> http.Request fails { std.Malformed } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET / HTTP/1.1\r\nHost: localhost\r\n")
+    if !headers.is_empty() {
+        rx.push_str(headers)
+        if !headers.ends_with("\r\n") {
+            rx.push_str("\r\n")
+        }
+    }
+    rx.push_str("\r\n")
+    let scan: u64 = 0
+    match http.next_request(rx.view_of(), mut scan, rx.len() + 64) {
+        .Whole { req: wire } => http.Request.from_wire(wire, move rx),
+        _ => fail std.Malformed { at: 0 },
+    }
+}
+
+test "a password hash matches only its own password" {
+    provide { std.sys.Random.Live } {
+        let hashed = hash_password("correct horse")?
+        assert password_matches("correct horse", hashed)
+        assert !password_matches("correct horse ", hashed)
+        assert !password_matches("", hashed)
+        assert hashed.starts_with("$$argon2id$$v=19$$m=19456,t=2,p=1$$")
+        assert hash_password("correct horse")? != hashed
+        for broken in ["", "$$argon2id$$", "$$argon2id$$v=19$$m=19456,t=2,p=1$$zz$$zz", "plain"] {
+            assert !password_matches("correct horse", broken)
+        }
+    }
+}
+
+test "random_hex and hash_token produce deterministic hex digests" {
+    provide { std.sys.Random.Live } {
+        let a = random_hex(32)?
+        let b = random_hex(32)?
+        assert a.len() == 64
+        assert b.len() == 64
+        assert a != b
+        let digest = hash_token(a)
+        assert digest.len() == 64
+        assert digest != a
+        assert hash_token(a) == digest
+    }
+}
+
+/// A clock that steps backwards each call to verify throttling never underflows.
+layer BackwardsClock: std.sys.Clock {
+    let left: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(1_000_000_000_000)
+
+    fn now() -> u64 { std.sync.Shared.with(left, { a => a.fetch_sub(1_000_000_000, .AcqRel) }) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+test "attempts throttle after 5 failures and survive backwards clocks" {
+    provide { BackwardsClock, Attempts.InMemory } {
+        for _ in 0..5 { assert Attempts.start("ada") == 0 }
+        assert Attempts.start("ada") == 30
+    }
+    provide { std.sys.Clock.Test, Attempts.InMemory } {
+        for _ in 0..5 { assert Attempts.start("ada") == 0 }
+        assert Attempts.start("ada") == 30
+        assert Attempts.start("bob") == 0
+        Attempts.succeeded("ada")
+        assert Attempts.start("ada") == 0
+    }
+}
+
+test "bearer_token, cookie, and format_session_cookie parse and format headers" {
+    assert bearer_token(make_request("Authorization: Bearer secret123\r\n")?) == .Some("secret123")
+    assert bearer_token(make_request("authorization: bearer secret123\r\n")?) == .Some("secret123")
+    assert bearer_token(make_request("Authorization: Bearer\r\n")?) == .Some("")
+    assert bearer_token(make_request("Authorization: Basic YTpi\r\n")?) is .None
+    assert bearer_token(make_request("")?) is .None
+
+    assert cookie(make_request("Cookie: a=1; sid=tok123\r\n")?, "sid") == .Some("tok123")
+    assert cookie(make_request("Cookie: a=1\r\n")?, "sid") is .None
+
+    assert format_session_cookie("sid", "tok123", 3600, true) == .Some("sid=tok123; Path=/; Max-Age=3600; SameSite=Lax; Secure; HttpOnly")
+    assert format_session_cookie("sid", "", 0, false) == .Some("sid=; Path=/; Max-Age=0; SameSite=Lax; HttpOnly")
+}

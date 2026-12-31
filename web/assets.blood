@@ -1,0 +1,103 @@
+namespace vial.web
+
+@derive(Eq, Show)
+pub struct Frontend {
+    pub tags: str,
+    pub version: str,
+}
+
+@derive(Eq, Show)
+pub struct NotBuilt {
+    pub message: str,
+}
+
+pub shareable service Assets {
+    fn current() -> Frontend
+}
+
+pub layer Assets.Of(frontend: Frontend): Assets {
+    fn current() -> Frontend { frontend.clone() }
+}
+
+@derive(std.Json)
+priv struct ManifestEntry {
+    file: str,
+    @std.Json(default: true) css: Vec<str>,
+    @std.Json(default: true) imports: Vec<str>,
+}
+
+priv fn strip_trailing_slash(s: str) -> str {
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == '/' {
+        n -= 1
+    }
+    s[0..n].clone()
+}
+
+priv fn strip_leading_slash(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == '/' {
+        i += 1
+    }
+    s[i..s.len()].clone()
+}
+
+priv fn join_asset_url(prefix: str, file: str) -> str {
+    let p = strip_trailing_slash(prefix)
+    let f = strip_leading_slash(file)
+    if p.is_empty() { "/$f" } else { "$p/$f" }
+}
+
+pub fn assets_dev(url: str, entry: str) -> Frontend {
+    let base = strip_trailing_slash(url)
+    let clean_entry = strip_leading_slash(entry)
+    Frontend {
+        tags: "<script type=\"module\" src=\"$base/@vite/client\"></script>\n<script type=\"module\" src=\"$base/$clean_entry\"></script>",
+        version: "dev",
+    }
+}
+
+priv fn collect_css(
+    manifest: Map<str, ManifestEntry>,
+    key: str,
+    mut visited: Set<str>,
+    mut seen_css: Set<str>,
+    mut out_css: Vec<str>,
+) {
+    if !visited.insert(key.clone()) { return }
+    let .Some(item) = manifest.lookup(key) else { return }
+    for sheet in item.css {
+        if seen_css.insert(sheet.clone()) {
+            out_css.push(sheet.clone())
+        }
+    }
+    for imp in item.imports {
+        collect_css(manifest, imp, mut visited, mut seen_css, mut out_css)
+    }
+}
+
+pub fn assets_built(dir: str, entry: str, url_prefix: str) -> Frontend needs { std.sys.Fs } fails { NotBuilt } {
+    let clean_dir = strip_trailing_slash(dir)
+    let manifest_path = "$clean_dir/.vite/manifest.json"
+    let raw = std.sys.Fs.read_text(manifest_path)
+        ?? fail NotBuilt { message: "no web client manifest in $dir" }
+    let manifest = std.json.decode<Map<str, ManifestEntry>>(raw)
+        ?? fail NotBuilt { message: "invalid vite manifest in $dir" }
+    let item = manifest.get(entry)
+        ?? fail NotBuilt { message: "missing entry $entry in $manifest_path" }
+
+    let script_url = join_asset_url(url_prefix, item.file)
+    let tags = "<script type=\"module\" src=\"$script_url\"></script>"
+
+    let visited: Set<str> = Set.new()
+    let seen_css: Set<str> = Set.new()
+    let sheets: Vec<str> = []
+    collect_css(manifest, entry, mut visited, mut seen_css, mut sheets)
+    for sheet in sheets {
+        let css_url = join_asset_url(url_prefix, sheet)
+        tags.push("\n<link rel=\"stylesheet\" href=\"$css_url\">")
+    }
+
+    let version = std.enc.hex_32(std.hash.blake3(raw))
+    Frontend { tags, version }
+}
