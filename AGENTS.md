@@ -1,16 +1,16 @@
 # Agent instructions
 
-Vial is a lightweight web framework for Blood applications, organized as a multi-package workspace so
-each package stays minimal in dependencies and capabilities.
+Vial is a lightweight web framework for Blood applications, shipped as a single Blood package (`vial`)
+organized into focused module folders (`web/`, `auth/`, `mcp/`, `sqlite/`).
 
 It uses the Blood programming language. If you don't have it, you can set it up
 by following these instructions: https://github.com/anomalyco/blood and read its skill.
 
-## Workspace structure
+## Package structure
 
-`workspace.blood` groups the library packages and pins the Blood toolchain:
+`package.blood` defines the single `vial` library package and pins the Blood toolchain:
 
-- `web/` (`vial.web`, deps: `http`):
+- `web/` (`vial.web`):
   - `assets.blood`: Vite manifest and dev-server tags, `shareable service Assets`
   - `inertia.blood`: Inertia v3 HTML/JSON rendering, version `409`, and `inertia_redirect`
   - `files.blood`: `shareable service WebFiles`, safe static file serving (`serve_file`) with immutable cache on hashed assets, and RFC 5987 `content_disposition`
@@ -18,22 +18,22 @@ by following these instructions: https://github.com/anomalyco/blood and read its
   - `errors.blood`: `Refusal`/`RefusalKind` (`refusal_json`, `refusal_text`) and `problem_json`
   - `env.blood`: `InvalidSetting`, `env_host`, `env_port`, `env_bool`, `env_required`
   - `server.blood`: `ServerOptions`, `server_config`, `worker_config`, `run_server_with_hub`, `run_server`
-- `auth/` (`vial.auth`, deps: `http`):
+- `auth/` (`vial.auth`):
   - `passwords.blood`: Argon2id `hash_password`/`password_matches`, SHA-256 `hash_token`, `random_hex`
   - `attempts.blood`: `shareable service Attempts` and `Attempts.InMemory` brute-force throttle
   - `http.blood`: `bearer_token`, `cookie`, `format_session_cookie`
-- `mcp/` (`vial.mcp`, deps: `std` only):
+- `mcp/` (`vial.mcp`):
   - `mcp.blood`: stateless MCP JSON-RPC protocol (`2026-07-28` + legacy handshake), header checks, text/image tool content
-- `sqlite/` (`vial.sqlite`, deps: `sql`, `sql.sqlite`):
+- `sqlite/` (`vial.sqlite`):
   - `queue.blood`: single-writer `Database.Queue`, `serve()`, `Shared: sql.Db` adapter, and `enable_network_safe_mode()`
 
 ## Library rules
 
-- Keep every package completely domain-free: no app-specific types, schemas, or business logic.
-- Respect capability boundaries between packages: `vial.mcp` stays `std`-only (`caps: []`), `vial.web` and `vial.auth` never depend on `sql`, and `vial.sqlite` never depends on `http`.
-- Never put a `fn main()` inside a library package: fetched packages with a `main` force capability grants on consumers (and host layers like `PoolTasks` are refused when fetched). Put any example binaries in a separate workspace member if needed later.
+- Keep every module completely domain-free: no app-specific types, schemas, or business logic.
+- Keep module folders cleanly separated: `mcp/` uses only `std`, `web/` and `auth/` don't touch `sql`, and `sqlite/` doesn't touch `http`.
+- Never put a `fn main()` inside the library package: fetched packages with a `main` force capability grants on consumers (and host layers like `PoolTasks` are refused when fetched).
 - Services used from worker-pool routes (`Assets`, `WebFiles`, `Attempts`, `Database`) must be `pub shareable service`.
-- Run `blood pkg lock` whenever dependencies or the `toolchain` version in `workspace.blood` change.
+- Run `blood pkg lock` whenever dependencies or the `toolchain` version in `package.blood` change.
 
 ## Blood
 
