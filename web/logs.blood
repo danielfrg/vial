@@ -1,0 +1,70 @@
+namespace vial.web
+
+/// Default capacity and per-line byte limit for `Logs.InMemory`.
+pub const DEFAULT_MAX_LOG_LINES: u64 = 500
+pub const DEFAULT_MAX_LOG_BYTES: u64 = 500
+
+/// One recorded log line. `time` is milliseconds since 1970 (UTC).
+@derive(std.Json, Eq, Show)
+pub struct LogLine {
+    pub time: i64,
+    pub text: str,
+}
+
+/// Bounded in-memory log buffer that also writes each line to stderr.
+pub shareable service Logs {
+    /// Prints `text` to stderr and appends it to the buffer (truncated if over the byte limit).
+    fn add(text: str)
+    /// The kept lines, oldest first.
+    fn list() -> Vec<LogLine>
+}
+
+/// Bounded in-memory log buffer with default limits (`500` lines, `500` bytes per line).
+pub layer Logs.InMemory: Logs needs { std.sys.Stdio, std.sys.Clock } {
+    let lines: std.sync.Shared<std.sync.Mutex<Vec<LogLine>>> = std.sync.Shared.new_mutex<Vec<LogLine>>([])
+
+    fn add(text: str) {
+        record_line(lines, text, DEFAULT_MAX_LOG_LINES, DEFAULT_MAX_LOG_BYTES)
+    }
+    fn list() -> Vec<LogLine> {
+        std.sync.Shared.with_mutex(lines, { mut l => l.clone() })
+    }
+}
+
+/// Bounded in-memory log buffer with custom limits (each clamped to at least 1).
+pub layer Logs.Bounded(max_lines: u64, max_bytes: u64): Logs needs { std.sys.Stdio, std.sys.Clock } {
+    let lines: std.sync.Shared<std.sync.Mutex<Vec<LogLine>>> = std.sync.Shared.new_mutex<Vec<LogLine>>([])
+
+    fn add(text: str) {
+        record_line(lines, text, max_lines, max_bytes)
+    }
+    fn list() -> Vec<LogLine> {
+        std.sync.Shared.with_mutex(lines, { mut l => l.clone() })
+    }
+}
+
+priv fn record_line(
+    lines: std.sync.Shared<std.sync.Mutex<Vec<LogLine>>>,
+    text: str,
+    max_lines: u64,
+    max_bytes: u64,
+) needs { std.sys.Stdio, std.sys.Clock } {
+    let cap_lines = if max_lines == 0 { 1 } else { max_lines }
+    let cap_bytes = if max_bytes == 0 { 1 } else { max_bytes }
+    std.sys.Stdio.eprintln(text)
+    let line = LogLine { time: std.sys.Clock.wall().ns / 1_000_000, text: truncate_line(text, cap_bytes) }
+    std.sync.Shared.with_mutex(lines, { mut l =>
+        if l.len() >= cap_lines { l.drop_front(l.len() + 1 - cap_lines) }
+        l.push(line)
+    })
+}
+
+priv fn truncate_line(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    let short = ""
+    for c in text.chars() {
+        if short.len() >= max_bytes { break }
+        short.push_char(c)
+    }
+    "$short…"
+}

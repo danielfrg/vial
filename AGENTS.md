@@ -11,9 +11,10 @@ by following these instructions: https://github.com/anomalyco/blood and read its
 `package.blood` defines the single `vial` library package and pins the Blood toolchain:
 
 - `web/` (`vial.web`):
-  - `assets.blood`: Vite manifest and dev-server tags, `shareable service Assets`
-  - `inertia.blood`: Inertia v3 HTML/JSON rendering, version `409`, and `inertia_redirect`
-  - `files.blood`: `shareable service WebFiles`, safe static file serving (`serve_file`) with immutable cache on hashed assets, and RFC 5987 `content_disposition`
+  - `assets.blood`: Vite manifest and dev-server tags, `load_frontend`, `shareable service Assets`
+  - `inertia.blood`: Inertia v3 HTML/JSON rendering (`DocumentOptions` with `title` and `head_html`), version `409`, and `inertia_redirect`
+  - `files.blood`: `shareable service WebFiles`, safe static file serving (`serve_file`, `serve_asset`) with immutable cache on hashed assets, and RFC 5987 `content_disposition`
+  - `logs.blood`: `LogLine`, `shareable service Logs`, bounded in-memory log buffers (`Logs.InMemory`, `Logs.Bounded`) that mirror to stderr
   - `middleware.blood`: `clean_path_redirect`, `check_origin_if_present`, `check_same_origin`, `check_configured_origin`, `is_json_content_type`, `apply_default_headers`
   - `errors.blood`: `Refusal`/`RefusalKind` (`refusal_json`, `refusal_text`) and `problem_json`
   - `env.blood`: `InvalidSetting`, `env_host`, `env_port`, `env_bool`, `env_required`
@@ -31,7 +32,7 @@ by following these instructions: https://github.com/anomalyco/blood and read its
 
 - Keep every module completely domain-free: no app-specific types, schemas, or business logic.
 - Keep module folders cleanly separated: `mcp/` uses only `std`, `web/` and `auth/` don't touch `sql`, and `sqlite/` doesn't touch `http`.
-- Services used from worker-pool routes (`Assets`, `WebFiles`, `Attempts`, `Database`) must be `pub shareable service`.
+- Services used from worker-pool routes (`Assets`, `WebFiles`, `Logs`, `Attempts`, `Database`) must be `pub shareable service`.
 - Run `blood pkg lock` whenever dependencies or the `toolchain` version in `package.blood` change.
 
 ## Blood

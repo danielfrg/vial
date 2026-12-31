@@ -96,7 +96,7 @@ test "inertia renders html on first visit, json on X-Inertia, 409 on stale versi
     }
     let opts = DocumentOptions {
         title: "App — Page & <Setup>",
-        head_script: "<script>window.__prefs=1</script>",
+        head_html: "<script>window.__prefs=1</script>",
     }
 
     provide { Assets.Of(fe) } {
@@ -106,12 +106,14 @@ test "inertia renders html on first visit, json on X-Inertia, 409 on stale versi
         assert first.content_type == "text/html; charset=utf-8"
         assert first.header("Vary") == .Some("X-Inertia")
         let html = body_text(first)
-        assert html.contains("<title>App — Page &amp; &lt;Setup&gt;</title>")
-        assert html.contains("<script>window.__prefs=1</script>")
+        assert html.contains("<title>App — Page &amp; &lt;Setup&gt;</title>\n<script>window.__prefs=1</script>")
         assert html.contains("<script data-page=\"app\" type=\"application/json\">")
         assert html.contains("\\u003c/script>")
         assert !html.contains("alert(1)</script>")
         assert html.contains("/assets/app-12345678.js")
+
+        let minimal = body_text(inertia_render(first_req, "Items/Index", SampleProps { greeting: "hi" }, DocumentOptions { title: "Plain" }))
+        assert minimal.contains("<title>Plain</title>\n<script type=\"module\"")
 
         let visit_req = make_request(
             .Get,
@@ -164,6 +166,12 @@ test "assets_built reads vite manifest and hashes version" {
         assert built2.version != built1.version
 
         assert (try assets_built("missing/dir", "src/app.ts", "")).is_err()
+
+        let from_built = load_frontend("dist", .None)?
+        assert from_built == built2
+        let from_dev = load_frontend("missing/dir", .Some("http://localhost:5191"))?
+        assert from_dev.version == "dev"
+        assert from_dev.tags.contains("src=\"http://localhost:5191/src/app.ts\"")
     }
 
     let dev = assets_dev("http://localhost:5191/", "src/app.ts")
@@ -263,6 +271,27 @@ test "serve_file rejects traversal, dotfiles, directories, non-GET/HEAD, and set
         assert r_head.header("Cache-Control") == .Some("no-cache")
         assert r_head.content_type == "text/html; charset=utf-8"
         assert r_head.body is .SizedEmpty(_)
+
+        // serve_asset serves hashed JS and font files with immutable cache headers
+        std.sys.write_text("public/web/assets/font-Ab12cd34.woff2", "woff2-data")?
+        std.sys.write_text("public/web/assets/font-Ab12cd34.woff", "woff-data")?
+        provide { WebFiles.In("public/web") } {
+            let a_js = serve_asset(make_request(.Get, "/assets/app-Ab12cd34.js", "Host: localhost\r\n")?, "app-Ab12cd34.js")
+            assert a_js.status == 200
+            assert a_js.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+
+            let a_woff2 = serve_asset(make_request(.Get, "/assets/font-Ab12cd34.woff2", "Host: localhost\r\n")?, "font-Ab12cd34.woff2")
+            assert a_woff2.status == 200
+            assert a_woff2.content_type == "font/woff2"
+            assert a_woff2.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+
+            let a_woff = serve_asset(make_request(.Get, "/assets/font-Ab12cd34.woff", "Host: localhost\r\n")?, "font-Ab12cd34.woff")
+            assert a_woff.status == 200
+            assert a_woff.content_type == "font/woff"
+
+            let a_trav = serve_asset(make_request(.Get, "/assets/../outside.txt", "Host: localhost\r\n")?, "../outside.txt")
+            assert a_trav.status == 404
+        }
     }
 }
 
@@ -436,7 +465,7 @@ test "env helpers parse host, port, bool, and required values" {
 
 test "server options translate to server and worker configs" {
     let opts = ServerOptions {
-        host: "127.0.0.1",
+        host: std.sys.Ipv4Addr.LOCALHOST,
         port: 8091,
         drain_ms: 2500,
         worker_threads: 4,
@@ -446,7 +475,7 @@ test "server options translate to server and worker configs" {
         write_ms: 120_000,
         max_response_bytes: 4_194_304,
     }
-    let sc = server_config(opts)?
+    let sc = server_config(opts)
     assert sc.addr == http.LOOPBACK
     assert sc.port == 8091
     assert sc.drain_ms == 2500
@@ -460,21 +489,41 @@ test "server options translate to server and worker configs" {
     assert wc.max_response_bytes == 4_194_304
 
     let any_opts = ServerOptions {
-        host: "0.0.0.0",
+        host: std.sys.Ipv4Addr.parse("0.0.0.0")?,
         port: 8091,
         drain_ms: 1000,
         worker_threads: 2,
         max_in_flight: 16,
     }
-    let sc_any = server_config(any_opts)?
+    let sc_any = server_config(any_opts)
     assert sc_any.addr == http.ANY_ADDR
+}
 
-    let bad_opts = ServerOptions {
-        host: "not-an-ip",
-        port: 8091,
-        drain_ms: 1000,
-        worker_threads: 2,
-        max_in_flight: 16,
+test "in-memory logs keep bounded history and truncate long lines" {
+    provide { std.sys.SystemStdio, std.sys.Clock.Live, Logs.InMemory } {
+        Logs.add("a".repeat(2000))
+        let first = Logs.list()
+        assert first.len() == 1
+        assert first[0].text.len() < 600
+        assert first[0].text.ends_with("…")
+        assert first[0].time > 0
+
+        for i in 0..600 { Logs.add("$i") }
+        let lines = Logs.list()
+        assert lines.len() == DEFAULT_MAX_LOG_LINES
+        assert lines[0].text == "100"
+        assert lines[DEFAULT_MAX_LOG_LINES - 1].text == "599"
     }
-    assert (try server_config(bad_opts)).is_err()
+
+    provide { std.sys.SystemStdio, std.sys.Clock.Live, Logs.Bounded(3, 5) } {
+        Logs.add("short")
+        Logs.add("longer than five")
+        Logs.add("héllo world")
+        Logs.add("last")
+        let lines = Logs.list()
+        assert lines.len() == 3
+        assert lines[0].text == "longe…"
+        assert lines[1].text.ends_with("…")
+        assert lines[2].text == "last"
+    }
 }

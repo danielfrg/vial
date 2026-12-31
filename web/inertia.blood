@@ -3,7 +3,7 @@ namespace vial.web
 @derive(Eq, Show)
 pub struct DocumentOptions {
     pub title: str,
-    pub head_script: str,
+    pub head_html: str = "",
 }
 
 @derive(std.Json)
@@ -75,15 +75,15 @@ priv fn escape_html_text(text: str) -> str {
 priv fn render_document(page_json: str, tags: str, opts: DocumentOptions) -> str {
     let safe_page = page_json.replace("<", "\\u003c")
     let title = escape_html_text(opts.title)
-    let head_block = if opts.head_script.is_empty() {
+    let head_block = if opts.head_html.is_empty() {
         ""
     } else {
-        "\n${opts.head_script}"
+        "\n${opts.head_html}"
     }
     let tags_block = if tags.is_empty() {
         ""
     } else {
         "\n$tags"
     }
-    "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">$head_block\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>$title</title>$tags_block\n</head>\n<body>\n<script data-page=\"app\" type=\"application/json\">$safe_page</script>\n<div id=\"app\"></div>\n</body>\n</html>\n"
+    "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>$title</title>$head_block$tags_block\n</head>\n<body>\n<script data-page=\"app\" type=\"application/json\">$safe_page</script>\n<div id=\"app\"></div>\n</body>\n</html>\n"
 }

@@ -185,6 +185,8 @@ priv fn mime_for_name(name: str) -> Option<str> {
         ".txt" => .Some("text/plain; charset=utf-8"),
         ".wasm" => .Some("application/wasm"),
         ".webp" => .Some("image/webp"),
+        ".woff" => .Some("font/woff"),
+        ".woff2" => .Some("font/woff2"),
         ".xml" => .Some("text/xml; charset=utf-8"),
         _ => match std.mime.from_extension(ext) {
             .Some(ct) => if ct.starts_with("text/") { .Some("$ct; charset=utf-8") } else { .Some(ct) },
@@ -291,4 +293,14 @@ pub fn serve_file(req: http.Request, rel_path: str, opts: StaticOptions) -> http
     }
 
     not_found_response()
+}
+
+/// Serves a built Vite asset from `<WebFiles.dir()>/assets/<file>` with immutable caching on hashed files.
+pub fn serve_asset(req: http.Request, file: str) -> http.Response needs { WebFiles, std.sys.Fs } {
+    serve_file(req, "assets/$file", StaticOptions {
+        root_dir: WebFiles.dir(),
+        index_file: .None,
+        immutable_prefix: .Some("assets/"),
+        fallback_not_found: true,
+    })
 }

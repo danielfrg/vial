@@ -101,3 +101,11 @@ pub fn assets_built(dir: str, entry: str, url_prefix: str) -> Frontend needs { s
     let version = std.enc.hex_32(std.hash.blake3(raw))
     Frontend { tags, version }
 }
+
+/// Loads the frontend from Vite's dev server when `vite_url` is set, or from the built manifest in `web_dir`.
+pub fn load_frontend(web_dir: str, vite_url: Option<str>, entry: str = "src/app.ts") -> Frontend
+    needs { std.sys.Fs }
+    fails { NotBuilt } {
+    if vite_url is .Some(url) { return assets_dev(url, entry) }
+    assets_built(web_dir, entry, "")?
+}
