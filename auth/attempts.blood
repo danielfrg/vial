@@ -29,7 +29,12 @@ pub layer Attempts.InMemory: Attempts needs { std.sys.Clock } {
                 count = all[i].count + 1
             }
             all.retain({ f => f.key != key })
-            if all.len() >= MAX_KEYS { let _ = try all.remove(0) }
+            if all.len() >= MAX_KEYS {
+                match try all.remove(0) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
             all.push(Tried { key: key.clone(), count, last_ns: now })
             0
         } })
